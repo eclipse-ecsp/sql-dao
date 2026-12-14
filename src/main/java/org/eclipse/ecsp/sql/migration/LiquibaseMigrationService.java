@@ -50,6 +50,7 @@ import liquibase.command.core.helpers.DbUrlConnectionArgumentsCommandStep;
 import liquibase.database.Database;
 import liquibase.database.DatabaseFactory;
 import liquibase.database.jvm.JdbcConnection;
+import liquibase.exception.LiquibaseException;
 import liquibase.lockservice.DatabaseChangeLogLock;
 import liquibase.lockservice.LockService;
 import liquibase.lockservice.LockServiceFactory;
@@ -179,7 +180,7 @@ public class LiquibaseMigrationService {
     /**
      * The caller holds the schema's advisory lock, so no live sql-dao migrator owns a LOCKED row.
      */
-    private static void releaseStaleLock(Database database, String target) throws Exception {
+    private static void releaseStaleLock(Database database, String target) throws LiquibaseException {
         LockService lockService = LockServiceFactory.getInstance().getLockService(database);
         DatabaseChangeLogLock[] locks = lockService.listLocks();
         if (locks.length == 0) {
@@ -190,14 +191,14 @@ public class LiquibaseMigrationService {
         lockService.forceReleaseLock();
     }
 
-    private static void update(Database database, String changeLog) throws Exception {
+    private static void update(Database database, String changeLog) throws LiquibaseException {
         CommandScope update = new CommandScope(UpdateCommandStep.COMMAND_NAME);
         update.addArgumentValue(UpdateCommandStep.CHANGELOG_FILE_ARG, changeLogPath(changeLog));
         update.addArgumentValue(DbUrlConnectionArgumentsCommandStep.DATABASE_ARG, database);
         update.execute();
     }
 
-    private static void rollbackCount(Database database, String changeLog, int count) throws Exception {
+    private static void rollbackCount(Database database, String changeLog, int count) throws LiquibaseException {
         CommandScope rollback = new CommandScope(RollbackCountCommandStep.COMMAND_NAME);
         rollback.addArgumentValue(DatabaseChangelogCommandStep.CHANGELOG_FILE_ARG, changeLogPath(changeLog));
         rollback.addArgumentValue(RollbackCountCommandStep.COUNT_ARG, count);
@@ -220,6 +221,6 @@ public class LiquibaseMigrationService {
      */
     @FunctionalInterface
     private interface LiquibaseCommand {
-        void run(Database database) throws Exception;
+        void run(Database database) throws LiquibaseException;
     }
 }
