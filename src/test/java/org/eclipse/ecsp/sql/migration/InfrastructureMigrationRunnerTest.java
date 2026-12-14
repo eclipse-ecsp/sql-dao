@@ -43,7 +43,6 @@ import org.eclipse.ecsp.sql.migration.MigrationDataSourceResolver.DatabaseTarget
 import org.eclipse.ecsp.sql.migration.MigrationDataSourceResolver.MigrationSession;
 import org.eclipse.ecsp.sql.migration.MigrationException.MigrationErrorCode;
 import org.eclipse.ecsp.sql.migration.SqlDaoLiquibaseProperties.MigrationRetryProperties;
-import org.eclipse.ecsp.sql.multitenancy.TenantDatabaseProperties;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import javax.sql.DataSource;
@@ -61,7 +60,6 @@ import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.mock;
-import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.times;
 import static org.mockito.Mockito.verify;
 import static org.mockito.Mockito.when;
@@ -117,14 +115,6 @@ class InfrastructureMigrationRunnerTest {
         verify(session).resolveForDatabase(orders);
         verify(session).resolveForDatabase(billing);
         verify(liquibaseService, times(DATABASE_COUNT)).runPublicMigrations(connection, "public", PUBLIC_CHANGELOG);
-    }
-
-    @Test
-    void skipsPhaseOneWithoutPublicChangelog() {
-        properties.setPublicChangeLog(null);
-        assertTrue(runner.runInfrastructureMigrations(Map.of("t1", new TenantDatabaseProperties()), session)
-                .isEmpty());
-        verify(resolver, never()).distinctDatabases(anyMap());
     }
 
     @Test

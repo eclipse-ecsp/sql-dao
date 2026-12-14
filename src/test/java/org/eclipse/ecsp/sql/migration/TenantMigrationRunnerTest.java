@@ -64,7 +64,6 @@ import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.locks.ReentrantLock;
-import static org.eclipse.ecsp.sql.migration.MigrationDataSourceResolver.normalizeJdbcUrl;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNotSame;
@@ -75,7 +74,6 @@ import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.ArgumentMatchers.eq;
-import static org.mockito.ArgumentMatchers.isNull;
 import static org.mockito.Mockito.doAnswer;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
@@ -89,8 +87,8 @@ import static org.mockito.Mockito.when;
  */
 class TenantMigrationRunnerTest {
 
-    private static final String DB_A = "jdbc:postgresql://db-a/orders_db";
-    private static final String DB_B = "jdbc:postgresql://db-b/billing_db";
+    private static final String DB_A = "jdbc:postgresql://db-a:5432/orders_db";
+    private static final String DB_B = "jdbc:postgresql://db-b:5432/billing_db";
     private static final String TENANT_CHANGELOG = "db/changelog/db.changelog-tenant.xml";
     private static final int ROLLBACK_COUNT = 2;
     private static final int WORK_ARGUMENT = 4;
@@ -107,8 +105,8 @@ class TenantMigrationRunnerTest {
     private SchemaProvisioningService provisioningService;
     private LiquibaseMigrationService liquibaseService;
     private InfrastructureMigrationRunner infrastructureRunner;
-    private MigrationConfigurationValidator validator;
     private Map<String, DataSource> targetDataSources;
+    private Map<String, TenantDatabaseProperties> tenantConfigs;
     private DataSource migrationDataSource;
     private Connection connection;
     private TenantMigrationRunner runner;
@@ -126,13 +124,13 @@ class TenantMigrationRunnerTest {
         provisioningService = mock(SchemaProvisioningService.class);
         liquibaseService = mock(LiquibaseMigrationService.class);
         infrastructureRunner = mock(InfrastructureMigrationRunner.class);
-        validator = mock(MigrationConfigurationValidator.class);
         targetDataSources = new HashMap<>();
+        tenantConfigs = new HashMap<>();
         migrationDataSource = mock(DataSource.class);
         connection = mock(Connection.class);
         when(session.resolve(anyString(), any(), any())).thenReturn(migrationDataSource);
         runner = new TenantMigrationRunner(properties, resolver, schemaLock, provisioningService, liquibaseService,
-                infrastructureRunner, validator, new MigrationRetryExecutor(properties), targetDataSources);
+                infrastructureRunner, new MigrationRetryExecutor(properties), targetDataSources, tenantConfigs);
         doAnswer(invocation -> {
             assertTrue(((ReentrantLock) runner.tenantLock(invocation.getArgument(1))).isHeldByCurrentThread());
             ((SchemaMigrationLock.LockedWork) invocation.getArgument(WORK_ARGUMENT)).execute(connection);
@@ -147,7 +145,7 @@ class TenantMigrationRunnerTest {
         DataSource pool = mock(DataSource.class);
         targetDataSources.put("b_tenant", pool);
         Set<String> failed = runner.migrateAllTenants(Map.of("b_tenant", tenant(DB_A, "schema_b"),
-                "a_tenant", tenant(DB_A, "schema_a")), Set.of(), session);
+                "a_tenant", tenant(DB_A, "schema_a")), session);
         assertTrue(failed.isEmpty());
         assertEquals(List.of("a_tenant", "b_tenant"), migrated);
         verify(session).resolve(eq("b_tenant"), any(), eq(pool));
@@ -158,23 +156,31 @@ class TenantMigrationRunnerTest {
 
     @Test
     void provisionsSchemaBeforeMigratingWhenSchemaConfigured() {
-        runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1"), "t2", tenant(DB_A, null)), Set.of(), session);
+        runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1"), "t2", tenant(DB_A, null)), session);
         verify(provisioningService).ensureSchema(connection, "t1", "tenant1");
         verify(provisioningService, never()).ensureSchema(any(), eq("t2"), any());
     }
 
     @Test
-    void skipsTenantsOfFailedDatabases() {
+    void migratesTenantsOfAllDatabases() {
         Set<String> failed = runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1"),
-                "t2", tenant(DB_B, "tenant2")), Set.of(normalizeJdbcUrl(DB_A)), session);
-        assertEquals(Set.of("t1"), failed);
-        assertEquals(List.of("t2"), migrated);
+                "t2", tenant(DB_B, "tenant2")), session);
+        assertTrue(failed.isEmpty());
+        assertEquals(List.of("t1", "t2"), migrated);
+    }
+
+    @Test
+    void skipsAndReportsTenantsWithUnusableJdbcUrl() {
+        Set<String> failed = runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1"),
+                "t2", tenant("jdbc:postgresql://db-a/orders_db", "tenant2")), session);
+        assertEquals(Set.of("t2"), failed);
+        assertEquals(List.of("t1"), migrated);
     }
 
     @Test
     void migratesSharedSchemaOnceButNeverDeduplicatesTenantsWithoutSchema() {
         runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "shared_schema"), "t2", tenant(DB_A, "shared_schema"),
-                "t3", tenant(DB_A, null), "t4", tenant(DB_A, null)), Set.of(), session);
+                "t3", tenant(DB_A, null), "t4", tenant(DB_A, null)), session);
         assertEquals(List.of("t1", "t3", "t4"), migrated);
     }
 
@@ -183,7 +189,7 @@ class TenantMigrationRunnerTest {
         doThrow(new MigrationException("x", "t1", MigrationErrorCode.MIGRATION_FAILED))
                 .when(liquibaseService).runMigrations(any(), eq("t1"), any(), anyString());
         Set<String> failed = runner.migrateAllTenants(
-                Map.of("t1", tenant(DB_A, "tenant1"), "t2", tenant(DB_A, "tenant2")), Set.of(), session);
+                Map.of("t1", tenant(DB_A, "tenant1"), "t2", tenant(DB_A, "tenant2")), session);
         assertEquals(Set.of("t1"), failed);
         assertEquals(List.of("t2"), migrated);
     }
@@ -196,7 +202,7 @@ class TenantMigrationRunnerTest {
             allStarted.await(AWAIT_SECONDS, TimeUnit.SECONDS);
             return migrated.add(invocation.getArgument(1));
         }).when(liquibaseService).runMigrations(any(), anyString(), any(), anyString());
-        Set<String> failed = runner.migrateAllTenants(tenants(PARALLEL_TENANTS), Set.of(), session);
+        Set<String> failed = runner.migrateAllTenants(tenants(PARALLEL_TENANTS), session);
         assertTrue(failed.isEmpty());
         assertEquals(PARALLEL_TENANTS, migrated.size());
     }
@@ -214,7 +220,7 @@ class TenantMigrationRunnerTest {
             return migrated.add(invocation.getArgument(1));
         }).when(liquibaseService).runMigrations(any(), anyString(), any(), anyString());
         CompletableFuture<Set<String>> result = CompletableFuture.supplyAsync(
-                () -> runner.migrateAllTenants(tenants(MANY_TENANTS), Set.of(), session));
+                () -> runner.migrateAllTenants(tenants(MANY_TENANTS), session));
         try {
             // Every worker is blocked, so a third concurrent migration would show up during the observation window.
             Awaitility.await().atMost(Duration.ofSeconds(AWAIT_SECONDS))
@@ -229,16 +235,16 @@ class TenantMigrationRunnerTest {
     }
 
     @Test
-    void parallelRunStillSkipsFailedDatabasesAndDeduplicatesSharedSchemas() {
+    void parallelRunStillDeduplicatesSharedSchemas() {
         properties.setParallelism(PARALLEL_TENANTS);
         Map<String, TenantDatabaseProperties> tenants = new HashMap<>();
         tenants.put("t1", tenant(DB_A, "shared_schema"));
         tenants.put("t2", tenant(DB_A, "shared_schema"));
         tenants.put("t3", tenant(DB_A, "tenant3"));
         tenants.put("t4", tenant(DB_B, "tenant4"));
-        Set<String> failed = runner.migrateAllTenants(tenants, Set.of(normalizeJdbcUrl(DB_B)), session);
-        assertEquals(Set.of("t4"), failed);
-        assertEquals(List.of("t1", "t3"), migrated.stream().sorted().toList());
+        Set<String> failed = runner.migrateAllTenants(tenants, session);
+        assertTrue(failed.isEmpty());
+        assertEquals(List.of("t1", "t3", "t4"), migrated.stream().sorted().toList());
     }
 
     @Test
@@ -246,7 +252,7 @@ class TenantMigrationRunnerTest {
         properties.setParallelism(PARALLEL_TENANTS);
         doThrow(new MigrationException("x", "t2", MigrationErrorCode.MIGRATION_FAILED))
                 .when(liquibaseService).runMigrations(any(), eq("t2"), any(), anyString());
-        Set<String> failed = runner.migrateAllTenants(tenants(MANY_TENANTS), Set.of(), session);
+        Set<String> failed = runner.migrateAllTenants(tenants(MANY_TENANTS), session);
         assertEquals(Set.of("t2"), failed);
         assertEquals(MANY_TENANTS - 1, migrated.size());
         assertFalse(migrated.contains("t2"));
@@ -260,7 +266,7 @@ class TenantMigrationRunnerTest {
             bothRunning.await(AWAIT_SECONDS, TimeUnit.SECONDS);
             throw new MigrationException("x", invocation.getArgument(1), MigrationErrorCode.MIGRATION_FAILED);
         }).when(liquibaseService).runMigrations(any(), anyString(), any(), anyString());
-        assertEquals(Set.of("t1", "t2"), runner.migrateAllTenants(tenants(TWO_WORKERS), Set.of(), session));
+        assertEquals(Set.of("t1", "t2"), runner.migrateAllTenants(tenants(TWO_WORKERS), session));
         assertTrue(migrated.isEmpty());
         assertFalse(((ReentrantLock) runner.tenantLock("t1")).isLocked());
     }
@@ -270,7 +276,7 @@ class TenantMigrationRunnerTest {
         doThrow(new IllegalStateException("bug")).when(liquibaseService)
                 .runMigrations(any(), eq("t1"), any(), anyString());
         Set<String> failed = runner.migrateAllTenants(
-                Map.of("t1", tenant(DB_A, "tenant1"), "t2", tenant(DB_A, "tenant2")), Set.of(), session);
+                Map.of("t1", tenant(DB_A, "tenant1"), "t2", tenant(DB_A, "tenant2")), session);
         assertEquals(Set.of("t1"), failed);
         assertEquals(List.of("t2"), migrated);
     }
@@ -279,7 +285,7 @@ class TenantMigrationRunnerTest {
     void retriesFailureWithFreshConnectionAndLock() {
         doThrow(failure("t1")).doAnswer(invocation -> migrated.add(invocation.getArgument(1)))
                 .when(liquibaseService).runMigrations(any(), eq("t1"), any(), anyString());
-        assertTrue(runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1")), Set.of(), session).isEmpty());
+        assertTrue(runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1")), session).isEmpty());
         assertEquals(List.of("t1"), migrated);
         verify(session, times(TWO_WORKERS)).resolve(eq("t1"), any(), any());
         verify(schemaLock, times(TWO_WORKERS)).withLockedConnection(any(), eq("t1"), eq("tenant1"), anyInt(), any());
@@ -290,7 +296,7 @@ class TenantMigrationRunnerTest {
     void retriesWhenTheAdminPoolCannotBeCreatedYet() {
         doThrow(failure("t1")).doReturn(migrationDataSource)
                 .when(session).resolve(eq("t1"), any(), any());
-        assertTrue(runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1")), Set.of(), session).isEmpty());
+        assertTrue(runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1")), session).isEmpty());
         assertEquals(List.of("t1"), migrated);
     }
 
@@ -298,7 +304,7 @@ class TenantMigrationRunnerTest {
     void givesUpWhenFailureOutlastsTheAttemptsAndReportsTheTenant() {
         doThrow(failure("t1")).when(liquibaseService).runMigrations(any(), eq("t1"), any(), anyString());
         assertEquals(Set.of("t1"),
-                runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1")), Set.of(), session));
+                runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1")), session));
         verify(liquibaseService, times(MigrationRetryProperties.DEFAULT_MAX_ATTEMPTS))
                 .runMigrations(any(), eq("t1"), any(), anyString());
     }
@@ -309,7 +315,7 @@ class TenantMigrationRunnerTest {
                 new SQLException("syntax error", "42601")))
                 .when(liquibaseService).runMigrations(any(), eq("t1"), any(), anyString());
         assertEquals(Set.of("t1"),
-                runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1")), Set.of(), session));
+                runner.migrateAllTenants(Map.of("t1", tenant(DB_A, "tenant1")), session));
         verify(liquibaseService, times(MigrationRetryProperties.DEFAULT_MAX_ATTEMPTS))
                 .runMigrations(any(), eq("t1"), any(), anyString());
     }
@@ -318,7 +324,7 @@ class TenantMigrationRunnerTest {
     void retryReleasesTheTenantLockAndKeepsOtherTenantsMigrating() {
         doThrow(failure("t1")).when(liquibaseService).runMigrations(any(), eq("t1"), any(), anyString());
         Set<String> failed = runner.migrateAllTenants(
-                Map.of("t1", tenant(DB_A, "tenant1"), "t2", tenant(DB_A, "tenant2")), Set.of(), session);
+                Map.of("t1", tenant(DB_A, "tenant1"), "t2", tenant(DB_A, "tenant2")), session);
         assertEquals(Set.of("t1"), failed);
         assertEquals(List.of("t2"), migrated);
         assertFalse(((ReentrantLock) runner.tenantLock("t1")).isLocked());
@@ -336,7 +342,8 @@ class TenantMigrationRunnerTest {
     void rollbackIsNeverRetried() {
         doThrow(failure("t1")).when(liquibaseService).rollbackMigrations(any(), eq("t1"), any(), anyInt());
         TenantDatabaseProperties tenant = tenant(DB_A, "tenant1");
-        assertThrows(MigrationException.class, () -> runner.rollbackTenant("t1", tenant, null, ROLLBACK_COUNT));
+        tenantConfigs.put("t1", tenant);
+        assertThrows(MigrationException.class, () -> runner.rollbackTenant("t1", ROLLBACK_COUNT));
         verify(liquibaseService).rollbackMigrations(any(), eq("t1"), any(), anyInt());
     }
 
@@ -355,14 +362,16 @@ class TenantMigrationRunnerTest {
     }
 
     @Test
-    void runtimeMigrationReportsFailuresThroughReturnValue() {
+    void runtimeMigrationStillMigratesTenantWhenPhaseOneFails() {
         properties.setPublicChangeLog("db/changelog/db.changelog-public.xml");
-        TenantDatabaseProperties tenant = tenant(DB_A, "tenant1");
         when(infrastructureRunner.migrateDatabase(any(), eq(session))).thenReturn(false);
-        assertFalse(runner.migrateTenant("t1", tenant, mock(DataSource.class)));
-        assertTrue(migrated.isEmpty());
+        assertTrue(runner.migrateTenant("t1", tenant(DB_A, "tenant1"), mock(DataSource.class)));
+        assertEquals(List.of("t1"), migrated);
+    }
 
-        properties.setPublicChangeLog(null);
+    @Test
+    void runtimeMigrationReportsFailuresThroughReturnValue() {
+        TenantDatabaseProperties tenant = tenant(DB_A, "tenant1");
         doThrow(new MigrationException("x", "t1", MigrationErrorCode.MIGRATION_FAILED))
                 .when(liquibaseService).runMigrations(any(), eq("t1"), any(), anyString());
         assertFalse(runner.migrateTenant("t1", tenant, mock(DataSource.class)));
@@ -372,23 +381,29 @@ class TenantMigrationRunnerTest {
     @Test
     void rollbackRunsUnderTheSchemaLock() {
         TenantDatabaseProperties tenant = tenant(DB_A, "tenant1");
-        runner.rollbackTenant("t1", tenant, null, ROLLBACK_COUNT);
+        DataSource pool = mock(DataSource.class);
+        tenantConfigs.put("t1", tenant);
+        targetDataSources.put("t1", pool);
+        runner.rollbackTenant("t1", ROLLBACK_COUNT);
+        verify(session).resolve("t1", tenant, pool);
         verify(liquibaseService).rollbackMigrations(connection, "t1", "tenant1", ROLLBACK_COUNT);
         verify(session).close();
+    }
+
+    @Test
+    void rollbackRejectsUnknownTenantAndInvalidArguments() {
+        assertEquals(MigrationErrorCode.INVALID_CONFIGURATION,
+                assertThrows(MigrationException.class, () -> runner.rollbackTenant("unknown", 1)).getErrorCode());
+        assertThrows(MigrationException.class, () -> runner.rollbackTenant(" ", 1));
+        assertThrows(MigrationException.class, () -> runner.rollbackTenant(null, 1));
+        assertThrows(MigrationException.class, () -> runner.rollbackTenant("t1", 0));
+        verify(resolver, never()).openSession();
     }
 
     @Test
     void tenantLockIsStablePerTenant() {
         assertSame(runner.tenantLock("t1"), runner.tenantLock("t1"));
         assertNotSame(runner.tenantLock("t1"), runner.tenantLock("t2"));
-    }
-
-    @Test
-    void delegatesTenantValidation() {
-        TenantDatabaseProperties tenant = tenant(DB_A, "tenant1");
-        when(validator.validateTenant("t1", tenant)).thenReturn(List.of("problem"));
-        assertEquals(List.of("problem"), runner.validateTenant("t1", tenant));
-        verify(schemaLock, never()).withLockedConnection(any(), isNull(), any(), anyInt(), any());
     }
 
     private static MigrationException failure(String tenantId) {

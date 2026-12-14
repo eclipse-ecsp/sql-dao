@@ -46,7 +46,6 @@ import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.springframework.mock.env.MockEnvironment;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -120,12 +119,6 @@ class MigrationStartupValidationTest {
     }
 
     @Test
-    void rejectsCurrentSchemaInTenantUrl() {
-        tenants.put("tenant3", tenant(APP_DB + "?currentSchema=other", "tenant3_schema"));
-        assertInvalid("must not carry currentSchema");
-    }
-
-    @Test
     void doesNotValidateSchemaNamesAtStartup() {
         tenants.put("tenant3", tenant(APP_DB, "Tenant3"));
         tenants.put("tenant4", tenant(APP_DB, "public"));
@@ -136,7 +129,7 @@ class MigrationStartupValidationTest {
     @Test
     void rejectsAdminAliasesForTheSameDatabaseAndMissingUrls() {
         properties.getAdmin().put("a", admin(APP_DB));
-        properties.getAdmin().put("b", admin("jdbc:postgresql://DB-HOST/appdb?ssl=true"));
+        properties.getAdmin().put("b", admin("jdbc:postgresql://DB-HOST:5432/appdb?ssl=true"));
         properties.getAdmin().put("c", admin(null));
         MigrationException exception = assertThrows(MigrationException.class, () -> validator.validate(tenants));
         assertTrue(exception.getMessage().contains("point to the same database"));
@@ -144,12 +137,9 @@ class MigrationStartupValidationTest {
     }
 
     @Test
-    void validatesTenantForRuntimeOnboarding() {
-        assertTrue(validator.validateTenant("tenant1", tenants.get("tenant1")).isEmpty());
-        List<String> errors = validator.validateTenant("bad", tenant(APP_DB + "?currentSchema=other", "bad_schema"));
-        assertEquals(1, errors.size());
-        assertTrue(errors.get(0).startsWith("tenants.profile.bad: "));
-        assertTrue(validator.validateTenant("no_schema", tenant(APP_DB + "?currentSchema=other", null)).isEmpty());
+    void rejectsAdminAliasUrlWithoutPort() {
+        properties.getAdmin().put("a", admin("jdbc:postgresql://db-host/appdb"));
+        assertInvalid("sqldao.liquibase.admin.a.jdbc-url is invalid");
     }
 
     private void assertInvalid(String expectedMessagePart) {

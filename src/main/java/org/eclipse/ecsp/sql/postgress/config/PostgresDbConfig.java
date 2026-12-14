@@ -48,7 +48,6 @@ import jakarta.annotation.PreDestroy;
 import org.apache.commons.lang3.StringUtils;
 import org.eclipse.ecsp.sql.authentication.CredentialsProvider;
 import org.eclipse.ecsp.sql.dao.constants.HealthConstants;
-import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.dao.constants.MultitenantConstants;
 import org.eclipse.ecsp.sql.dao.constants.PostgresDbConstants;
 import org.eclipse.ecsp.sql.dao.utils.SqlDaoUtils;
@@ -81,7 +80,6 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import static org.eclipse.ecsp.sql.dao.constants.PostgresDbConstants.ONE_WAY_TLS_AUTH_MECHANISM;
-import static org.postgresql.PGProperty.CURRENT_SCHEMA;
 import static org.postgresql.PGProperty.SSL;
 import static org.postgresql.PGProperty.SSL_MODE;
 import static org.postgresql.PGProperty.SSL_RESPONSE_TIMEOUT;
@@ -130,14 +128,6 @@ public class PostgresDbConfig {
     /** Flag to enable or disable multi-tenancy */
     @Value("${" + MultitenantConstants.MULTITENANCY_ENABLED + ":false}")
     private boolean isMultitenancyEnabled;
-
-    /** Whether Liquibase migration support is enabled; it puts the shared schema on tenant search paths. */
-    @Value("${" + MigrationConstants.LIQUIBASE_ENABLED + ":false}")
-    private boolean liquibaseEnabled;
-
-    /** Shared schema that follows the tenant schema on the search path when Liquibase is enabled. */
-    @Value("${" + MigrationConstants.LIQUIBASE_PUBLIC_SCHEMA + ":" + MigrationConstants.DEFAULT_PUBLIC_SCHEMA + "}")
-    private String publicSchema = MigrationConstants.DEFAULT_PUBLIC_SCHEMA;
 
     /** The Constant LOGGER. */
     private static final Logger LOGGER = LoggerFactory.getLogger(PostgresDbConfig.class);
@@ -484,23 +474,13 @@ public class PostgresDbConfig {
      * @return the data source
      */
     public DataSource createAndGetDataSource(DatabaseProperties dbProperties) {
-        return new HikariDataSource(buildHikariConfig(dbProperties));
-    }
-
-    /**
-     * Builds the Hikari configuration for a tenant pool.
-     *
-     * @param dbProperties the tenant database properties
-     * @return the Hikari configuration
-     */
-    HikariConfig buildHikariConfig(DatabaseProperties dbProperties) {
 
         HikariConfig config = new HikariConfig();
 
         config.setJdbcUrl(dbProperties.getJdbcUrl());
         // validate() already ensures schema, if set, is non-blank
         if (dbProperties.getSchema() != null) {
-            applySchema(config, dbProperties.getSchema());
+            config.setSchema(dbProperties.getSchema());
         }
         config.setUsername(dbProperties.getUserName());
         config.setPassword(dbProperties.getPassword());
@@ -536,20 +516,7 @@ public class PostgresDbConfig {
                     dbProperties.getSslMode(), dbProperties.getSslResponseTimeout(),
                     dbProperties.getRootCrtPath());
         }
-        return config;
-    }
-
-    /**
-     * Applies the tenant schema to every pooled connection. With Liquibase enabled, the search path becomes
-     * {@code <schema>,<public-schema>} so that shared objects created by Phase 1 (extensions, shared functions)
-     * resolve unqualified; {@code HikariConfig.setSchema} would leave only the tenant schema on the search path.
-     */
-    private void applySchema(HikariConfig config, String schema) {
-        if (liquibaseEnabled && StringUtils.isNotBlank(publicSchema) && !schema.equals(publicSchema)) {
-            config.addDataSourceProperty(CURRENT_SCHEMA.getName(), schema + "," + publicSchema);
-        } else {
-            config.setSchema(schema);
-        }
+        return new HikariDataSource(config);
     }
 
     /**

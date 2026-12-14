@@ -50,7 +50,6 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
@@ -94,7 +93,6 @@ class TenantAwareDataSourceMigrationTest {
         migrationRunner = mock(TenantMigrationRunner.class);
         tenantLock = new CountingLock();
         when(migrationRunner.tenantLock(TENANT)).thenReturn(tenantLock);
-        when(migrationRunner.validateTenant(anyString(), any())).thenReturn(List.of());
         ObjectProvider<TenantMigrationRunner> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(migrationRunner);
 
@@ -141,17 +139,6 @@ class TenantAwareDataSourceMigrationTest {
         assertSame(newProperties, tenantConfigMap.get(TENANT));
         verify(postgresDbConfig).cleanupDataSource(previousPool);
         verify(postgresDbConfig, never()).cleanupDataSource(newPool);
-        verify(postgresDbConfig, never()).restoreCredentialsProvider(anyString(), any());
-    }
-
-    @Test
-    void configurationErrorsSkipTheMigrationButStillRegisterTheTenant() {
-        when(migrationRunner.validateTenant(TENANT, newProperties)).thenReturn(List.of("bad schema"));
-        assertTrue(tenantAwareDataSource.addOrUpdateTenantDataSource(TENANT, newProperties));
-        verify(migrationRunner, never()).migrateTenant(anyString(), any(), any());
-        assertSame(newPool, targetDataSources.get(TENANT));
-        assertSame(newProperties, tenantConfigMap.get(TENANT));
-        verify(postgresDbConfig).cleanupDataSource(previousPool);
         verify(postgresDbConfig, never()).restoreCredentialsProvider(anyString(), any());
     }
 

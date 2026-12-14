@@ -44,9 +44,6 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
-import org.springframework.boot.availability.AvailabilityChangeEvent;
-import org.springframework.boot.availability.ReadinessState;
-import org.springframework.context.ApplicationContext;
 import org.springframework.jdbc.core.JdbcTemplate;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ContextConfiguration;
@@ -56,37 +53,28 @@ import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
-import static org.junit.jupiter.api.Assertions.assertFalse;
 
 /**
- * Migrations in {@code after-ready} mode, with the whole application context: nothing is migrated while the context
- * starts, and the migrations run in the background once the application accepts traffic.
+ * Migrations in {@code async} mode, with the whole application context: the migrations run in the background,
+ * in parallel to the application startup.
  */
 @ExtendWith(SpringExtension.class)
 @ContextConfiguration(classes = {SqlDaoApplication.class})
 @TestPropertySource(locations = "classpath:application-dao-liquibase-test.properties",
-        properties = "sqldao.liquibase.startup-mode=after-ready")
+        properties = "sqldao.liquibase.startup-mode=async")
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-class LiquibaseAfterReadyIntegrationTest extends LiquibaseSpringTestSupport {
+class LiquibaseAsyncIntegrationTest extends LiquibaseSpringTestSupport {
 
     private static final int TENANT_CHANGESETS = 3;
     private static final long TIMEOUT_SECONDS = 60L;
     private static final long POLL_MILLIS = 50L;
 
     @Autowired
-    private ApplicationContext context;
-
-    @Autowired
     @Qualifier("jdbcTemplates")
     private Map<String, JdbcTemplate> jdbcTemplates;
 
     @Test
-    void migratesInTheBackgroundOnlyOnceTheApplicationAcceptsTraffic() throws Exception {
-        assertFalse(schemaExists("spring_a"), "nothing may be migrated while the context starts");
-        assertFalse(schemaExists("spring_b"));
-
-        AvailabilityChangeEvent.publish(context, this, ReadinessState.ACCEPTING_TRAFFIC);
-
+    void migratesInTheBackgroundWithoutWaitingForTraffic() {
         await().atMost(TIMEOUT_SECONDS, TimeUnit.SECONDS).pollInterval(POLL_MILLIS, TimeUnit.MILLISECONDS)
                 .ignoreExceptions().untilAsserted(() -> {
                     assertEquals(TENANT_CHANGESETS, count("spring_a.databasechangelog"));

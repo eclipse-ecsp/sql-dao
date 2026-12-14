@@ -39,38 +39,34 @@
 
 package org.eclipse.ecsp.sql.migration;
 
+import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.migration.MigrationException.MigrationErrorCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
 import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.List;
 import java.util.Set;
 import java.util.regex.Pattern;
-import java.util.stream.Collectors;
 
 /**
  * Validates schema names and creates missing tenant schemas (Phase 2).
  *
- * <p>Schema names are interpolated into DDL and {@code SET search_path}, because PostgreSQL accepts no bind
+ * <p>Schema names are interpolated into DDL, because PostgreSQL accepts no bind
  * parameters for identifiers. Every name is therefore validated before it reaches a statement, and quoted.
  */
-@Component
+@Service
 @ConditionalOnLiquibaseEnabled
 public class SchemaProvisioningService {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SchemaProvisioningService.class);
 
-    private static final Pattern SCHEMA_NAME = Pattern.compile("^[a-z_][a-z0-9_]{0,62}$");
-    private static final String INVALID_SCHEMA_NAME = "Invalid schema name '";
-    private static final String RESERVED_PREFIX = "pg_";
-    private static final String INFORMATION_SCHEMA = "information_schema";
-    private static final Set<String> DUPLICATE_SQL_STATES = Set.of("42P06", "23505");
-    private static final String SCHEMA_EXISTS_SQL = "SELECT 1 FROM pg_namespace WHERE nspname = ?";
+    private static final Pattern SCHEMA_NAME = Pattern.compile(MigrationConstants.SCHEMA_NAME_REGEX);
+    private static final Set<String> DUPLICATE_SQL_STATES = Set.of(MigrationConstants.SQL_STATE_DUPLICATE_SCHEMA,
+            MigrationConstants.SQL_STATE_UNIQUE_VIOLATION);
 
     private final SqlDaoLiquibaseProperties properties;
 
@@ -93,8 +89,7 @@ public class SchemaProvisioningService {
     public void validateSchemaName(String schema) {
         validateSharedSchemaName(schema);
         if (schema.equals(this.properties.getPublicSchema())) {
-            throw invalid("Schema '" + schema + "' is the shared schema (sqldao.liquibase.public-schema) "
-                    + "and cannot be used as a tenant schema");
+            throw invalid(String.format(MigrationConstants.MSG_SCHEMA_IS_SHARED, schema));
         }
     }
 
@@ -106,13 +101,13 @@ public class SchemaProvisioningService {
      */
     public void validateSharedSchemaName(String schema) {
         if (schema == null || !SCHEMA_NAME.matcher(schema).matches()) {
-            throw invalid(INVALID_SCHEMA_NAME + schema + "': it must match " + SCHEMA_NAME.pattern());
+            throw invalid(String.format(MigrationConstants.MSG_SCHEMA_NAME_MISMATCH, schema, SCHEMA_NAME.pattern()));
         }
-        if (schema.startsWith(RESERVED_PREFIX)) {
-            throw invalid(INVALID_SCHEMA_NAME + schema + "': names starting with pg_ are reserved");
+        if (schema.startsWith(MigrationConstants.RESERVED_SCHEMA_PREFIX)) {
+            throw invalid(String.format(MigrationConstants.MSG_SCHEMA_NAME_RESERVED_PREFIX, schema));
         }
-        if (INFORMATION_SCHEMA.equals(schema)) {
-            throw invalid(INVALID_SCHEMA_NAME + schema + "': it is reserved by PostgreSQL");
+        if (MigrationConstants.INFORMATION_SCHEMA.equals(schema)) {
+            throw invalid(String.format(MigrationConstants.MSG_SCHEMA_NAME_RESERVED, schema));
         }
     }
 
@@ -129,19 +124,20 @@ public class SchemaProvisioningService {
         validateSchemaName(schema);
         try {
             if (schemaExists(connection, schema)) {
-                LOGGER.debug("Schema {} already exists for tenant {}", schema, tenantId);
+                LOGGER.debug(MigrationConstants.LOG_SCHEMA_EXISTS, schema, tenantId);
                 return;
             }
             try (Statement statement = connection.createStatement()) {
-                statement.execute("CREATE SCHEMA IF NOT EXISTS " + quote(schema)); // NOSONAR validated and quoted
+                String sql = MigrationConstants.CREATE_SCHEMA_SQL_PREFIX + quote(schema);
+                statement.execute(sql); // NOSONAR validated and quoted
             }
-            LOGGER.info("Created schema {} for tenant {}", schema, tenantId);
+            LOGGER.info(MigrationConstants.LOG_SCHEMA_CREATED, schema, tenantId);
         } catch (SQLException e) {
             if (DUPLICATE_SQL_STATES.contains(e.getSQLState())) {
-                LOGGER.info("Schema {} for tenant {} was created concurrently", schema, tenantId);
+                LOGGER.info(MigrationConstants.LOG_SCHEMA_CREATED_CONCURRENTLY, schema, tenantId);
                 return;
             }
-            throw new MigrationException("Failed to create schema " + schema + " for tenant " + tenantId,
+            throw new MigrationException(String.format(MigrationConstants.MSG_SCHEMA_CREATION_FAILED, schema, tenantId),
                     tenantId, MigrationErrorCode.SCHEMA_CREATION_FAILED, e);
         }
     }
@@ -153,22 +149,12 @@ public class SchemaProvisioningService {
      * @return the quoted identifier
      */
     static String quote(String identifier) {
-        return "\"" + identifier.replace("\"", "\"\"") + "\"";
-    }
-
-    /**
-     * Builds {@code SET search_path TO "a", "b"}.
-     *
-     * @param schemas the schema names, in search order
-     * @return the {@code SET search_path} statement
-     */
-    static String setSearchPath(List<String> schemas) {
-        return "SET search_path TO " + schemas.stream().map(SchemaProvisioningService::quote)
-                .collect(Collectors.joining(", "));
+        return MigrationConstants.QUOTE + identifier.replace(MigrationConstants.QUOTE, MigrationConstants.ESCAPED_QUOTE)
+                + MigrationConstants.QUOTE;
     }
 
     private static boolean schemaExists(Connection connection, String schema) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(SCHEMA_EXISTS_SQL)) {
+        try (PreparedStatement statement = connection.prepareStatement(MigrationConstants.SCHEMA_EXISTS_SQL)) {
             statement.setString(1, schema);
             try (ResultSet resultSet = statement.executeQuery()) {
                 return resultSet.next();

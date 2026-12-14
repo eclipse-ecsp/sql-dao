@@ -51,7 +51,6 @@ import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.TreeMap;
-import java.util.regex.Pattern;
 
 /**
  * Configuration checks that always fail startup, whatever the {@code startup-mode} is.
@@ -59,9 +58,6 @@ import java.util.regex.Pattern;
 @Component
 @ConditionalOnLiquibaseEnabled
 public class MigrationConfigurationValidator {
-
-    private static final Pattern CURRENT_SCHEMA_PARAMETER =
-            Pattern.compile("[?&]currentSchema=", Pattern.CASE_INSENSITIVE);
 
     private final SqlDaoLiquibaseProperties properties;
     private final MigrationDataSourceResolver resolver;
@@ -82,60 +78,41 @@ public class MigrationConfigurationValidator {
     }
 
     /**
-     * Validates the global configuration, every tenant, and every database.
+     * Validates the global configuration and every database.
      *
      * @param tenants the tenants by identifier
      * @throws MigrationException with {@link MigrationErrorCode#INVALID_CONFIGURATION} listing every problem
      */
     public void validate(Map<String, TenantDatabaseProperties> tenants) {
         List<String> errors = new ArrayList<>(validateGlobal());
-        new TreeMap<>(tenants).forEach((tenantId, tenant) -> errors.addAll(validateTenant(tenantId, tenant)));
         errors.addAll(validateDatabases(tenants));
         if (!errors.isEmpty()) {
-            throw new MigrationException("Invalid Liquibase migration configuration:" + System.lineSeparator()
-                    + " - " + String.join(System.lineSeparator() + " - ", errors), null,
+            throw new MigrationException(MigrationConstants.INVALID_CONFIGURATION_HEADER + System.lineSeparator()
+                    + MigrationConstants.ERROR_LINE_PREFIX + String.join(
+                            System.lineSeparator() + MigrationConstants.ERROR_LINE_PREFIX, errors), null,
                     MigrationErrorCode.INVALID_CONFIGURATION);
         }
-    }
-
-    /**
-     * Validates one tenant. Used at startup and for each runtime onboarding.
-     *
-     * @param tenantId the tenant identifier
-     * @param tenant the tenant properties
-     * @return the problems found, empty when valid
-     */
-    public List<String> validateTenant(String tenantId, TenantDatabaseProperties tenant) {
-        List<String> errors = new ArrayList<>();
-        String prefix = "tenants.profile." + tenantId + ": ";
-        if (tenant.getSchema() != null && tenant.getJdbcUrl() != null
-                && CURRENT_SCHEMA_PARAMETER.matcher(tenant.getJdbcUrl()).find()) {
-            errors.add(prefix + "jdbc-url must not carry currentSchema when schema is set, because PgJDBC lets URL "
-                    + "parameters override the search path that sql-dao sets");
-        }
-        return errors;
     }
 
     private List<String> validateGlobal() {
         List<String> errors = new ArrayList<>();
         if (StringUtils.isBlank(this.properties.getChangeLog())) {
-            errors.add("sqldao.liquibase.change-log is required when sqldao.liquibase.enabled=true");
+            errors.add(MigrationConstants.ERR_CHANGE_LOG_REQUIRED);
         }
         if (Boolean.TRUE.equals(
                 this.environment.getProperty(MigrationConstants.DEFER_DATASOURCE_INITIALIZATION, Boolean.class))) {
-            errors.add(MigrationConstants.DEFER_DATASOURCE_INITIALIZATION + "=true is not supported: it makes "
-                    + "Hibernate initialize before the Liquibase migrations");
+            errors.add(MigrationConstants.ERR_DEFER_DATASOURCE_INITIALIZATION);
         }
         if (this.properties.getParallelism() < 1) {
-            errors.add("sqldao.liquibase.parallelism must be at least 1 but is " + this.properties.getParallelism());
+            errors.add(String.format(MigrationConstants.ERR_PARALLELISM, this.properties.getParallelism()));
         }
         if (this.properties.getRetry().getMaxAttempts() < 1) {
-            errors.add("sqldao.liquibase.retry.max-attempts must be at least 1 but is "
-                    + this.properties.getRetry().getMaxAttempts());
+            errors.add(String.format(MigrationConstants.ERR_RETRY_MAX_ATTEMPTS,
+                    this.properties.getRetry().getMaxAttempts()));
         }
         if (this.properties.getRetry().getDelayMs() < 0) {
-            errors.add("sqldao.liquibase.retry.delay-ms must not be negative but is "
-                    + this.properties.getRetry().getDelayMs());
+            errors.add(String.format(MigrationConstants.ERR_RETRY_DELAY,
+                    this.properties.getRetry().getDelayMs()));
         }
         errors.addAll(validateAdminAliases());
         return errors;
@@ -146,14 +123,19 @@ public class MigrationConfigurationValidator {
         Map<String, String> aliasByDatabase = new HashMap<>();
         new TreeMap<>(this.properties.getAdmin()).forEach((alias, admin) -> {
             if (StringUtils.isBlank(admin.getJdbcUrl())) {
-                errors.add("sqldao.liquibase.admin." + alias + ".jdbc-url is required");
+                errors.add(String.format(MigrationConstants.ERR_ADMIN_URL_REQUIRED, alias));
                 return;
             }
-            String database = MigrationDataSourceResolver.normalizeJdbcUrl(admin.getJdbcUrl());
+            String database;
+            try {
+                database = MigrationDataSourceResolver.normalizeJdbcUrl(admin.getJdbcUrl());
+            } catch (MigrationException e) {
+                errors.add(String.format(MigrationConstants.ERR_ADMIN_URL_INVALID, alias, e.getMessage()));
+                return;
+            }
             String other = aliasByDatabase.putIfAbsent(database, alias);
             if (other != null) {
-                errors.add("sqldao.liquibase.admin." + other + " and sqldao.liquibase.admin." + alias
-                        + " point to the same database");
+                errors.add(String.format(MigrationConstants.ERR_ADMIN_SAME_DATABASE, other, alias));
             }
         });
         return errors;
@@ -166,8 +148,8 @@ public class MigrationConfigurationValidator {
         }
         for (DatabaseTarget target : this.resolver.distinctDatabases(tenants)) {
             if (target.adminAlias() == null) {
-                errors.add("sqldao.liquibase.public-change-log is set, but no admin alias resolves for database "
-                        + target.key() + " (tenants " + target.tenantIds() + "); Phase 1 never runs on a tenant pool");
+                errors.add(String.format(MigrationConstants.ERR_NO_ADMIN_ALIAS_FOR_DATABASE, target.key(),
+                        target.tenantIds()));
             }
         }
         return errors;

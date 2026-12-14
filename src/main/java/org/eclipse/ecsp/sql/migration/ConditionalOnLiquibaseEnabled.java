@@ -55,6 +55,7 @@ import java.lang.annotation.Target;
 @Documented
 @Retention(RetentionPolicy.RUNTIME)
 @Target({ElementType.TYPE, ElementType.METHOD})
-@ConditionalOnProperty(prefix = MigrationConstants.LIQUIBASE_PREFIX, name = "enabled", havingValue = "true")
+@ConditionalOnProperty(prefix = MigrationConstants.LIQUIBASE_PREFIX, name = MigrationConstants.ENABLED_PROPERTY_NAME,
+        havingValue = MigrationConstants.TRUE_VALUE)
 public @interface ConditionalOnLiquibaseEnabled {
 }

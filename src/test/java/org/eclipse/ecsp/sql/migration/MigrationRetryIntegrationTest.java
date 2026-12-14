@@ -57,7 +57,6 @@ import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.mock;
 
 /**
  * Retries a migration whose database connection is killed in the middle of a changeset, using real PostgreSQL,
@@ -86,7 +85,7 @@ class MigrationRetryIntegrationTest {
         MigrationDataSourceResolver resolver = new MigrationDataSourceResolver(properties, null);
         Set<String> failed;
         try (MigrationSession session = resolver.openSession()) {
-            failed = runner(properties, resolver).migrateAllTenants(Map.of("tenant1", tenant()), Set.of(), session);
+            failed = runner(properties, resolver).migrateAllTenants(Map.of("tenant1", tenant()), session);
         }
 
         assertTrue(failed.isEmpty());
@@ -104,7 +103,7 @@ class MigrationRetryIntegrationTest {
         tenant.setSchema("no_retry_tenant");
         try (MigrationSession session = resolver.openSession()) {
             Set<String> failed =
-                    runner(properties, resolver).migrateAllTenants(Map.of("tenant2", tenant), Set.of(), session);
+                    runner(properties, resolver).migrateAllTenants(Map.of("tenant2", tenant), session);
             assertEquals(Set.of("tenant2"), failed);
         }
     }
@@ -128,7 +127,7 @@ class MigrationRetryIntegrationTest {
         MigrationRetryExecutor retry = new MigrationRetryExecutor(properties);
         return new TenantMigrationRunner(properties, resolver, lock, new SchemaProvisioningService(properties),
                 liquibase, new InfrastructureMigrationRunner(properties, resolver, lock, liquibase, retry),
-                mock(MigrationConfigurationValidator.class), retry, Map.of());
+                retry, Map.of(), Map.of());
     }
 
     private static TenantDatabaseProperties tenant() {

@@ -56,32 +56,29 @@ import liquibase.lockservice.LockServiceFactory;
 import liquibase.resource.ClassLoaderResourceAccessor;
 import liquibase.ui.LoggerUIService;
 import org.apache.commons.lang3.StringUtils;
+import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.migration.MigrationException.MigrationErrorCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.core.io.ResourceLoader;
-import org.springframework.stereotype.Component;
+import org.springframework.stereotype.Service;
 import java.sql.Connection;
-import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 
 /**
  * Runs Liquibase commands on a migration connection through the command API.
  *
- * <p>For every run, the connection's search path is set before the Liquibase {@code Database} is built, so that
- * unqualified raw SQL resolves to the target schema; {@code liquibaseSchemaName} places
+ * <p>For every run with a target schema, the connection's schema is set before the Liquibase {@code Database} is
+ * built, so that unqualified raw SQL resolves to the target schema; {@code liquibaseSchemaName} places
  * {@code DATABASECHANGELOG} and {@code DATABASECHANGELOGLOCK} inside that schema. The caller holds the schema's
  * advisory lock and evicts the connection afterwards.
  */
-@Component
+@Service
 @ConditionalOnLiquibaseEnabled
 public class LiquibaseMigrationService {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(LiquibaseMigrationService.class);
-    private static final String CLASSPATH_PREFIX = "classpath:";
 
     private final SqlDaoLiquibaseProperties properties;
     private final ClassLoader classLoader;
@@ -99,7 +96,7 @@ public class LiquibaseMigrationService {
     }
 
     /**
-     * Applies pending tenant changesets (Phase 3). The search path is the tenant schema, then the shared schema.
+     * Applies pending tenant changesets (Phase 3).
      *
      * @param connection the locked migration connection
      * @param tenantId the tenant identifier
@@ -108,8 +105,7 @@ public class LiquibaseMigrationService {
      * @throws MigrationException with {@link MigrationErrorCode#MIGRATION_FAILED} on failure
      */
     public void runMigrations(Connection connection, String tenantId, String schema, String changeLog) {
-        List<String> searchPath = schema == null ? List.of() : List.of(schema, this.properties.getPublicSchema());
-        execute(connection, tenantId, schema, searchPath, MigrationErrorCode.MIGRATION_FAILED,
+        execute(connection, tenantId, schema, MigrationErrorCode.MIGRATION_FAILED,
                 database -> update(database, changeLog));
     }
 
@@ -122,7 +118,7 @@ public class LiquibaseMigrationService {
      * @throws MigrationException with {@link MigrationErrorCode#MIGRATION_FAILED} on failure
      */
     public void runPublicMigrations(Connection connection, String schema, String changeLog) {
-        execute(connection, null, schema, List.of(schema), MigrationErrorCode.MIGRATION_FAILED,
+        execute(connection, null, schema, MigrationErrorCode.MIGRATION_FAILED,
                 database -> update(database, changeLog));
     }
 
@@ -136,17 +132,16 @@ public class LiquibaseMigrationService {
      * @throws MigrationException with {@link MigrationErrorCode#ROLLBACK_FAILED} on failure
      */
     public void rollbackMigrations(Connection connection, String tenantId, String schema, int count) {
-        List<String> searchPath = schema == null ? List.of() : List.of(schema, this.properties.getPublicSchema());
-        execute(connection, tenantId, schema, searchPath, MigrationErrorCode.ROLLBACK_FAILED,
+        execute(connection, tenantId, schema, MigrationErrorCode.ROLLBACK_FAILED,
                 database -> rollbackCount(database, this.properties.getChangeLog(), count));
     }
 
-    private void execute(Connection connection, String tenantId, String schema, List<String> searchPath,
-            MigrationErrorCode errorCode, LiquibaseCommand command) {
+    private void execute(Connection connection, String tenantId, String schema, MigrationErrorCode errorCode,
+            LiquibaseCommand command) {
         String target = SchemaMigrationLock.describe(tenantId, schema);
         try (ClassLoaderResourceAccessor resourceAccessor = new ClassLoaderResourceAccessor(this.classLoader)) {
-            if (!searchPath.isEmpty()) {
-                applySearchPath(connection, searchPath);
+            if (schema != null) {
+                connection.setSchema(schema);
             }
             Database database = DatabaseFactory.getInstance()
                     .findCorrectDatabaseImplementation(new JdbcConnection(connection));
@@ -160,12 +155,13 @@ public class LiquibaseMigrationService {
                 }
                 command.run(database);
             });
-            LOGGER.info("Liquibase run completed for {}", target);
+            LOGGER.info(MigrationConstants.LOG_LIQUIBASE_RUN_COMPLETED, target);
         } catch (MigrationException e) {
             throw e;
         } catch (Exception e) {
-            throw new MigrationException("Liquibase run failed for " + target + ": " + e.getMessage(), tenantId,
-                    errorCode, e);
+            throw new MigrationException(
+                    String.format(MigrationConstants.MSG_LIQUIBASE_RUN_FAILED, target, e.getMessage()),
+                    tenantId, errorCode, e);
         }
     }
 
@@ -180,12 +176,6 @@ public class LiquibaseMigrationService {
         return values;
     }
 
-    private static void applySearchPath(Connection connection, List<String> schemas) throws SQLException {
-        try (Statement statement = connection.createStatement()) {
-            statement.execute(SchemaProvisioningService.setSearchPath(schemas));
-        }
-    }
-
     /**
      * The caller holds the schema's advisory lock, so no live sql-dao migrator owns a LOCKED row.
      */
@@ -195,7 +185,7 @@ public class LiquibaseMigrationService {
         if (locks.length == 0) {
             return;
         }
-        LOGGER.warn("Releasing stale DATABASECHANGELOGLOCK for {}, held by {} since {}", target,
+        LOGGER.warn(MigrationConstants.LOG_STALE_LOCK_RELEASED, target,
                 locks[0].getLockedBy(), locks[0].getLockGranted());
         lockService.forceReleaseLock();
     }
@@ -222,7 +212,7 @@ public class LiquibaseMigrationService {
      * @return the path resolved by the class loader
      */
     static String changeLogPath(String changeLog) {
-        return StringUtils.removeStart(changeLog.trim(), CLASSPATH_PREFIX);
+        return StringUtils.removeStart(changeLog.trim(), MigrationConstants.CLASSPATH_PREFIX);
     }
 
     /**
