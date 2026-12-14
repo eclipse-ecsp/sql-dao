@@ -173,7 +173,7 @@ public class TenantMigrationRunner {
             boolean runPhaseOne = StringUtils.isNotBlank(this.properties.getPublicChangeLog());
             if (runPhaseOne && !this.infrastructureRunner.migrateDatabase(
                     this.resolver.databaseOf(tenantId, tenant), session)) {
-                LOGGER.warn(MigrationConstants.LOG_PHASE_ONE_FAILED_FOR_TENANT_DATABASE, tenantId);
+                LOGGER.error(MigrationConstants.LOG_PHASE_ONE_FAILED_FOR_TENANT_DATABASE, tenantId);
             }
             migrateSchema(tenantId, tenant, tenantPool, session);
             return true;
@@ -288,7 +288,7 @@ public class TenantMigrationRunner {
             } catch (InterruptedException e) {
                 executor.shutdownNow();
                 Thread.currentThread().interrupt();
-                LOGGER.warn(MigrationConstants.LOG_MIGRATION_INTERRUPTED);
+                LOGGER.error(MigrationConstants.LOG_MIGRATION_INTERRUPTED);
                 return;
             }
         }

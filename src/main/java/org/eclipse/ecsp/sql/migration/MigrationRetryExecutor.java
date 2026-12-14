@@ -93,7 +93,7 @@ public class MigrationRetryExecutor {
                 }
                 if (attemptNumber >= maxAttempts) {
                     if (maxAttempts > 1) {
-                        LOGGER.warn(MigrationConstants.LOG_RETRIES_EXHAUSTED, target, attemptNumber);
+                        LOGGER.error(MigrationConstants.LOG_RETRIES_EXHAUSTED, target, attemptNumber);
                     }
                     throw e;
                 }
