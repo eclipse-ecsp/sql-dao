@@ -49,7 +49,6 @@ import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
 import java.sql.Statement;
-import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -157,14 +156,10 @@ class SchemaProvisioningServiceTest {
     @Test
     void quotesIdentifiers() {
         assertEquals("\"tenant_1\"", SchemaProvisioningService.quote("tenant_1"));
-        assertEquals("SET search_path TO \"tenant_1\", \"public\"",
-                SchemaProvisioningService.setSearchPath(List.of("tenant_1", "public")));
     }
 
     @Test
     void escapesEmbeddedQuotesSoNameCannotEndIdentifierEarly() {
         assertEquals("\"a\"\"; DROP SCHEMA x; --\"", SchemaProvisioningService.quote("a\"; DROP SCHEMA x; --"));
-        assertEquals("SET search_path TO \"a\"\"b\", \"public\"",
-                SchemaProvisioningService.setSearchPath(List.of("a\"b", "public")));
     }
 }

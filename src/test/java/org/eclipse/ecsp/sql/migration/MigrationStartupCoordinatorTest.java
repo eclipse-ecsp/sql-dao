@@ -46,8 +46,6 @@ import org.eclipse.ecsp.sql.multitenancy.TenantDatabaseProperties;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.availability.AvailabilityChangeEvent;
-import org.springframework.boot.availability.ReadinessState;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
@@ -57,7 +55,6 @@ import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyMap;
-import static org.mockito.ArgumentMatchers.anySet;
 import static org.mockito.Mockito.doThrow;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
@@ -85,6 +82,7 @@ class MigrationStartupCoordinatorTest {
     void setUp() {
         properties = new SqlDaoLiquibaseProperties();
         properties.setChangeLog("db/changelog/db.changelog-tenant.xml");
+        properties.setPublicChangeLog("db/changelog/db.changelog-public.xml");
         validator = mock(MigrationConfigurationValidator.class);
         resolver = mock(MigrationDataSourceResolver.class);
         session = mock(MigrationSession.class);
@@ -92,7 +90,7 @@ class MigrationStartupCoordinatorTest {
         infrastructureRunner = mock(InfrastructureMigrationRunner.class);
         tenantRunner = mock(TenantMigrationRunner.class);
         when(infrastructureRunner.runInfrastructureMigrations(anyMap(), any())).thenReturn(Set.of());
-        when(tenantRunner.migrateAllTenants(anyMap(), anySet(), any())).thenReturn(Set.of());
+        when(tenantRunner.migrateAllTenants(anyMap(), any())).thenReturn(Set.of());
         tenantConfigMap = new HashMap<>();
         tenantConfigMap.put("default", new TenantDatabaseProperties());
         tenantConfigMap.put("tenant1", new TenantDatabaseProperties());
@@ -109,15 +107,23 @@ class MigrationStartupCoordinatorTest {
         coordinator.afterPropertiesSet();
         verify(validator).validate(tenantConfigMap);
         verify(infrastructureRunner).runInfrastructureMigrations(tenantConfigMap, session);
-        verify(tenantRunner).migrateAllTenants(tenantConfigMap, Set.of(), session);
+        verify(tenantRunner).migrateAllTenants(tenantConfigMap, session);
         verify(session).close();
     }
 
     @Test
-    void phaseOneFailuresAreSkippedInPhaseThree() {
+    void skipsPhaseOneWithoutPublicChangelog() {
+        properties.setPublicChangeLog(null);
+        coordinator.afterPropertiesSet();
+        verify(infrastructureRunner, never()).runInfrastructureMigrations(anyMap(), any());
+        verify(tenantRunner).migrateAllTenants(tenantConfigMap, session);
+    }
+
+    @Test
+    void phaseOneFailuresDoNotSkipTenantMigration() {
         when(infrastructureRunner.runInfrastructureMigrations(anyMap(), any())).thenReturn(Set.of("db"));
         coordinator.afterPropertiesSet();
-        verify(tenantRunner).migrateAllTenants(tenantConfigMap, Set.of("db"), session);
+        verify(tenantRunner).migrateAllTenants(tenantConfigMap, session);
     }
 
     @Test
@@ -130,47 +136,43 @@ class MigrationStartupCoordinatorTest {
 
     @Test
     void blockingModeFailureIsLoggedAndStartupContinues() {
-        when(tenantRunner.migrateAllTenants(anyMap(), anySet(), any()))
+        when(tenantRunner.migrateAllTenants(anyMap(), any()))
                 .thenThrow(new MigrationException("x", "tenant1", MigrationErrorCode.MIGRATION_FAILED));
         assertDoesNotThrow(() -> coordinator.afterPropertiesSet());
         verify(session).close();
     }
 
     @Test
-    void runOnStartupFalseOnlyValidates() {
-        properties.setRunOnStartup(false);
-        coordinator.afterPropertiesSet();
-        verify(validator).validate(anyMap());
-        verify(resolver, never()).openSession();
-    }
-
-    @Test
     void singleTenantModeMigratesOnlyTheDefaultTenant() {
         coordinator = coordinator(false);
         coordinator.afterPropertiesSet();
-        verify(tenantRunner).migrateAllTenants(Map.of("default", tenantConfigMap.get("default")), Set.of(), session);
+        verify(tenantRunner).migrateAllTenants(Map.of("default", tenantConfigMap.get("default")), session);
     }
 
     @Test
-    void afterReadyModeRunsOnceWhenTrafficIsAccepted() {
-        properties.setStartupMode(StartupMode.AFTER_READY);
+    void asyncModeValidatesThenMigratesInTheBackgroundOnce() {
+        properties.setStartupMode(StartupMode.ASYNC);
         coordinator.afterPropertiesSet();
         verify(validator).validate(anyMap());
-        verify(resolver, never()).openSession();
-
-        coordinator.onAcceptingTraffic(new AvailabilityChangeEvent<>(this, ReadinessState.REFUSING_TRAFFIC));
-        coordinator.onAcceptingTraffic(new AvailabilityChangeEvent<>(this, ReadinessState.ACCEPTING_TRAFFIC));
-        coordinator.onAcceptingTraffic(new AvailabilityChangeEvent<>(this, ReadinessState.ACCEPTING_TRAFFIC));
         await().atMost(AWAIT_TIMEOUT).untilAsserted(() -> verify(session).close());
-        verify(tenantRunner, times(1)).migrateAllTenants(anyMap(), anySet(), any());
+        verify(tenantRunner, times(1)).migrateAllTenants(tenantConfigMap, session);
     }
 
     @Test
-    void afterReadyFailureNeverStopsTheApplication() {
-        properties.setStartupMode(StartupMode.AFTER_READY);
-        when(tenantRunner.migrateAllTenants(anyMap(), anySet(), any())).thenThrow(new IllegalStateException("x"));
-        assertDoesNotThrow(() -> coordinator.runAfterReady());
-        verify(session).close();
+    void asyncModeConfigurationErrorsStillFailStartup() {
+        properties.setStartupMode(StartupMode.ASYNC);
+        doThrow(new MigrationException("bad", null, MigrationErrorCode.INVALID_CONFIGURATION))
+                .when(validator).validate(anyMap());
+        assertThrows(MigrationException.class, () -> coordinator.afterPropertiesSet());
+        verify(resolver, never()).openSession();
+    }
+
+    @Test
+    void asyncFailureNeverStopsTheApplication() {
+        properties.setStartupMode(StartupMode.ASYNC);
+        when(tenantRunner.migrateAllTenants(anyMap(), any())).thenThrow(new IllegalStateException("x"));
+        assertDoesNotThrow(() -> coordinator.afterPropertiesSet());
+        await().atMost(AWAIT_TIMEOUT).untilAsserted(() -> verify(session).close());
     }
 
     private MigrationStartupCoordinator coordinator(boolean multitenancyEnabled) {

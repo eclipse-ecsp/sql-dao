@@ -42,9 +42,7 @@ package org.eclipse.ecsp.sql.migration;
 import org.eclipse.ecsp.sql.migration.SqlDaoLiquibaseProperties.AdminDataSourceProperties;
 import org.eclipse.ecsp.sql.migration.SqlDaoLiquibaseProperties.MigrationRetryProperties;
 import org.eclipse.ecsp.sql.migration.SqlDaoLiquibaseProperties.StartupMode;
-import org.eclipse.ecsp.sql.multitenancy.TenantDatabaseProperties;
 import org.junit.jupiter.api.Test;
-import org.springframework.boot.context.properties.bind.Bindable;
 import org.springframework.boot.context.properties.bind.Binder;
 import org.springframework.boot.context.properties.source.MapConfigurationPropertySource;
 import java.util.Map;
@@ -71,7 +69,6 @@ class SqlDaoLiquibasePropertiesTest {
         assertNull(properties.getChangeLog());
         assertNull(properties.getPublicChangeLog());
         assertEquals("public", properties.getPublicSchema());
-        assertTrue(properties.isRunOnStartup());
         assertEquals(StartupMode.BLOCKING, properties.getStartupMode());
         assertEquals(SqlDaoLiquibaseProperties.DEFAULT_LOCK_TIMEOUT_SECONDS, properties.getLockTimeoutSeconds());
         assertEquals(1, properties.getParallelism());
@@ -88,7 +85,7 @@ class SqlDaoLiquibasePropertiesTest {
         Map<String, String> source = Map.ofEntries(
                 Map.entry("sqldao.liquibase.enabled", "true"),
                 Map.entry("sqldao.liquibase.change-log", "classpath:db/changelog/db.changelog-tenant.xml"),
-                Map.entry("sqldao.liquibase.startup-mode", "after-ready"),
+                Map.entry("sqldao.liquibase.startup-mode", "async"),
                 Map.entry("sqldao.liquibase.lock-timeout-seconds", String.valueOf(LOCK_TIMEOUT)),
                 Map.entry("sqldao.liquibase.release-stale-locks", "false"),
                 Map.entry("sqldao.liquibase.changelog-lock-wait-minutes", String.valueOf(LOCK_WAIT)),
@@ -101,7 +98,7 @@ class SqlDaoLiquibasePropertiesTest {
         SqlDaoLiquibaseProperties properties = new Binder(new MapConfigurationPropertySource(source))
                 .bind("sqldao.liquibase", SqlDaoLiquibaseProperties.class).get();
         assertTrue(properties.isEnabled());
-        assertEquals(StartupMode.AFTER_READY, properties.getStartupMode());
+        assertEquals(StartupMode.ASYNC, properties.getStartupMode());
         assertEquals(LOCK_TIMEOUT, properties.getLockTimeoutSeconds());
         assertFalse(properties.isReleaseStaleLocks());
         assertEquals(LOCK_WAIT, properties.getChangelogLockWaitMinutes());

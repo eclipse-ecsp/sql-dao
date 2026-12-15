@@ -39,7 +39,7 @@
 
 package org.eclipse.ecsp.sql.migration;
 
-import org.apache.commons.lang3.StringUtils;
+import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.migration.MigrationDataSourceResolver.DatabaseTarget;
 import org.eclipse.ecsp.sql.migration.MigrationDataSourceResolver.MigrationSession;
 import org.eclipse.ecsp.sql.multitenancy.TenantDatabaseProperties;
@@ -86,7 +86,8 @@ public class InfrastructureMigrationRunner {
     }
 
     /**
-     * Runs Phase 1 for every distinct database of the given tenants. Skipped when no public changelog is set.
+     * Runs Phase 1 for every distinct database of the given tenants.
+     * The caller decides whether Phase 1 applies, that is, whether a public changelog is set.
      *
      * @param tenants the tenants by identifier
      * @param session the migration session that owns the admin pools
@@ -95,10 +96,6 @@ public class InfrastructureMigrationRunner {
     public Set<String> runInfrastructureMigrations(Map<String, TenantDatabaseProperties> tenants,
             MigrationSession session) {
         Set<String> failedDatabases = new TreeSet<>();
-        if (StringUtils.isBlank(this.properties.getPublicChangeLog())) {
-            LOGGER.info("No sqldao.liquibase.public-change-log set; skipping Phase 1");
-            return failedDatabases;
-        }
         for (DatabaseTarget target : this.resolver.distinctDatabases(tenants)) {
             if (!migrateDatabase(target, session)) {
                 failedDatabases.add(target.key());
@@ -117,17 +114,18 @@ public class InfrastructureMigrationRunner {
     public boolean migrateDatabase(DatabaseTarget target, MigrationSession session) {
         String publicSchema = this.properties.getPublicSchema();
         try {
-            this.retryExecutor.run("shared schema of database " + target.key(), () -> {
+            String retryTarget = String.format(MigrationConstants.RETRY_TARGET_SHARED_SCHEMA_FORMAT, target.key());
+            this.retryExecutor.run(retryTarget, () -> {
                 DataSource adminPool = session.resolveForDatabase(target);
                 this.schemaLock.withLockedConnection(adminPool, null, publicSchema,
                         this.properties.getLockTimeoutSeconds(),
                         connection -> this.liquibaseService.runPublicMigrations(connection, publicSchema,
                                 this.properties.getPublicChangeLog()));
             });
-            LOGGER.info("Phase 1 completed for database {}", target.key());
+            LOGGER.info(MigrationConstants.LOG_PHASE_ONE_COMPLETED, target.key());
             return true;
         } catch (RuntimeException e) {
-            LOGGER.error("Phase 1 failed for database {}; tenants {} will not be migrated: {}", target.key(),
+            LOGGER.error(MigrationConstants.LOG_PHASE_ONE_FAILED, target.key(),
                     target.tenantIds(), e.getMessage(), e);
             return false;
         }

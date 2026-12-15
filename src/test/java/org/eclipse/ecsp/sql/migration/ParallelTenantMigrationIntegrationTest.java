@@ -60,7 +60,6 @@ import java.util.Map;
 import java.util.Set;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.mock;
 
 /**
  * Migrates several tenant schemas of one database in parallel through a shared admin pool, using the real advisory
@@ -95,7 +94,7 @@ class ParallelTenantMigrationIntegrationTest {
         Set<String> failed;
         MigrationDataSourceResolver resolver = new MigrationDataSourceResolver(properties, null);
         try (MigrationSession session = resolver.openSession()) {
-            failed = runner(properties, resolver).migrateAllTenants(tenants, Set.of(), session);
+            failed = runner(properties, resolver).migrateAllTenants(tenants, session);
         }
 
         assertTrue(failed.isEmpty());
@@ -114,7 +113,7 @@ class ParallelTenantMigrationIntegrationTest {
         MigrationRetryExecutor retry = new MigrationRetryExecutor(properties);
         return new TenantMigrationRunner(properties, resolver, lock, new SchemaProvisioningService(properties),
                 liquibase, new InfrastructureMigrationRunner(properties, resolver, lock, liquibase, retry),
-                mock(MigrationConfigurationValidator.class), retry, Map.of());
+                retry, Map.of(), Map.of());
     }
 
     private static boolean overlap(List<Timestamp[]> runs) {

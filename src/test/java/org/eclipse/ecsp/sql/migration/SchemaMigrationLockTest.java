@@ -47,7 +47,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.concurrent.atomic.AtomicBoolean;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -158,16 +157,20 @@ class SchemaMigrationLockTest {
 
     @Test
     void locksCurrentSchemaForTenantWithoutSchema() throws SQLException {
-        Statement currentSchemaQuery = mock(Statement.class);
-        ResultSet currentSchema = mock(ResultSet.class);
-        when(connection.createStatement()).thenReturn(currentSchemaQuery);
-        when(currentSchemaQuery.executeQuery("SELECT current_schema()")).thenReturn(currentSchema);
-        when(currentSchema.next()).thenReturn(true);
-        when(currentSchema.getString(1)).thenReturn("tenant_owner");
+        when(connection.getSchema()).thenReturn("tenant_owner");
         when(lockResult.getBoolean(1)).thenReturn(true);
         lock.withLockedConnection(dataSource, "t1", null, 1, c -> {
         });
         verify(statement, times(LOCK_AND_UNLOCK)).setString(SCHEMA_PARAMETER, "tenant_owner");
+    }
+
+    @Test
+    void locksEmptySchemaWhenConnectionHasNoCurrentSchema() throws SQLException {
+        when(connection.getSchema()).thenReturn(null);
+        when(lockResult.getBoolean(1)).thenReturn(true);
+        lock.withLockedConnection(dataSource, "t1", null, 1, c -> {
+        });
+        verify(statement, times(LOCK_AND_UNLOCK)).setString(SCHEMA_PARAMETER, "");
     }
 
     @Test

@@ -39,6 +39,7 @@
 
 package org.eclipse.ecsp.sql.migration;
 
+import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.migration.MigrationException.MigrationErrorCode;
 import org.eclipse.ecsp.sql.migration.SqlDaoLiquibaseProperties.MigrationRetryProperties;
 import org.slf4j.Logger;
@@ -92,30 +93,25 @@ public class MigrationRetryExecutor {
                 }
                 if (attemptNumber >= maxAttempts) {
                     if (maxAttempts > 1) {
-                        LOGGER.warn("Giving up on {} after {} attempts", target, attemptNumber);
+                        LOGGER.error(MigrationConstants.LOG_RETRIES_EXHAUSTED, target, attemptNumber);
                     }
                     throw e;
                 }
-                LOGGER.warn("Migration of {} failed on attempt {} of {}; retrying in {} ms: {}",
+                LOGGER.warn(MigrationConstants.LOG_RETRYING,
                         target, attemptNumber, maxAttempts, retry.getDelayMs(), e.getMessage());
-                pause(target, retry.getDelayMs(), e);
+                if (retry.getDelayMs() > 0) {
+                    try {
+                        Thread.sleep(retry.getDelayMs());
+                    } catch (InterruptedException interruption) {
+                        Thread.currentThread().interrupt();
+                        MigrationException interrupted = new MigrationException(
+                                String.format(MigrationConstants.MSG_RETRY_INTERRUPTED, target), e.getTenantId(),
+                                MigrationErrorCode.MIGRATION_FAILED, interruption);
+                        interrupted.addSuppressed(e);
+                        throw interrupted;
+                    }
+                }
             }
-        }
-    }
-
-    private static void pause(String target, long delayMs, MigrationException failure) {
-        if (delayMs <= 0) {
-            return;
-        }
-        try {
-            Thread.sleep(delayMs);
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            MigrationException interrupted = new MigrationException(
-                    "Interrupted while waiting to retry the migration of " + target, failure.getTenantId(),
-                    MigrationErrorCode.MIGRATION_FAILED, e);
-            interrupted.addSuppressed(failure);
-            throw interrupted;
         }
     }
 }

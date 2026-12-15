@@ -75,7 +75,6 @@ import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
-import static org.mockito.Mockito.mock;
 
 /**
  * Phases 1 to 3 against a real PostgreSQL: the real advisory lock, schema provisioning, Liquibase and PgJDBC, with
@@ -146,19 +145,13 @@ class LiquibaseMigrationFlowIntegrationTest {
     }
 
     @Test
-    void pgTrgmFromPhaseOneIsUsableUnqualifiedFromTenantChangelogsAndTenantPools() throws SQLException {
+    void pgTrgmFromPhaseOneIsUsableFromTenantChangelogs() throws SQLException {
         try (Harness harness = new Harness(TENANT_CHANGELOG).withPublicChangeLog().withAdmin("ordersdb", ORDERS_DB)) {
             assertTrue(harness.migrateAll(Map.of("trgm", tenant(ORDERS_DB, "flow_trgm"))).isEmpty());
 
             assertEquals("public", scalar(ORDERS_DB, "SELECT n.nspname FROM pg_extension e "
                     + "JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'pg_trgm'"));
-            try (HikariDataSource pool = pool(ORDERS_DB, "flow_trgm,public");
-                    Connection connection = pool.getConnection();
-                    Statement statement = connection.createStatement()) {
-                assertEquals("flow_trgm", single(statement, "SELECT current_schema()"));
-                assertEquals("1", single(statement, "SELECT count(*) FROM customers WHERE name % 'seed'"));
-                assertEquals("1", single(statement, "SELECT similarity('abc', 'abc')::int"));
-            }
+            assertNotNull(scalar(ORDERS_DB, "SELECT to_regclass('flow_trgm.customers_name_trgm')"));
         }
     }
 
@@ -204,7 +197,7 @@ class LiquibaseMigrationFlowIntegrationTest {
 
             ConnectionState after = connectionState(pool);
             assertNotEquals(before.backendPid(), after.backendPid(), "the migration connection must be evicted");
-            assertEquals(before.searchPath(), after.searchPath(), "the migration search path must not leak");
+            assertEquals(before.searchPath(), after.searchPath(), "the migration schema must not leak");
             assertEquals(0, after.advisoryLocks(), "the advisory lock must be released");
             assertEquals(1, count(ORDERS_DB, "flow_evict.databasechangelog"));
         }
@@ -306,7 +299,8 @@ class LiquibaseMigrationFlowIntegrationTest {
             assertTrue(harness.migrateAll(tenants).isEmpty());
             assertEquals(1, count(ORDERS_DB, "flow_rb.customers"));
 
-            harness.tenantRunner.rollbackTenant("rb", tenants.get("rb"), null, 1);
+            harness.tenantConfigs.putAll(tenants);
+            harness.tenantRunner.rollbackTenant("rb", 1);
 
             assertEquals(TENANT_CHANGESETS - 1, count(ORDERS_DB, "flow_rb.databasechangelog"));
             assertEquals(0, count(ORDERS_DB, "flow_rb.customers"), "the seed changeset must be rolled back");
@@ -372,11 +366,9 @@ class LiquibaseMigrationFlowIntegrationTest {
         return postgres.getJdbcUrl().replace("/" + ORDERS_DB, "/" + database);
     }
 
-    private static HikariDataSource pool(String database, String currentSchema) {
+    private static HikariDataSource pool(String database) {
         HikariConfig config = new HikariConfig();
-        String url = url(database);
-        config.setJdbcUrl(currentSchema == null ? url
-                : url + (url.contains("?") ? "&" : "?") + "currentSchema=" + currentSchema);
+        config.setJdbcUrl(url(database));
         config.setUsername(postgres.getUsername());
         config.setPassword(postgres.getPassword());
         config.setMaximumPoolSize(1);
@@ -454,6 +446,7 @@ class LiquibaseMigrationFlowIntegrationTest {
         private final SqlDaoLiquibaseProperties properties = new SqlDaoLiquibaseProperties();
         private final MigrationDataSourceResolver resolver = new MigrationDataSourceResolver(properties, null);
         private final Map<String, DataSource> targetDataSources = new ConcurrentHashMap<>();
+        private final Map<String, TenantDatabaseProperties> tenantConfigs = new ConcurrentHashMap<>();
         private final List<HikariDataSource> pools = new ArrayList<>();
         private final InfrastructureMigrationRunner infrastructureRunner;
         private final TenantMigrationRunner tenantRunner;
@@ -468,7 +461,7 @@ class LiquibaseMigrationFlowIntegrationTest {
             infrastructureRunner = new InfrastructureMigrationRunner(properties, resolver, lock, liquibase, retry);
             tenantRunner = new TenantMigrationRunner(properties, resolver, lock,
                     new SchemaProvisioningService(properties), liquibase, infrastructureRunner,
-                    mock(MigrationConfigurationValidator.class), retry, targetDataSources);
+                    retry, targetDataSources, tenantConfigs);
         }
 
         Harness withPublicChangeLog() {
@@ -486,7 +479,7 @@ class LiquibaseMigrationFlowIntegrationTest {
         }
 
         HikariDataSource tenantPool(String tenantId, String database) {
-            HikariDataSource pool = pool(database, null);
+            HikariDataSource pool = pool(database);
             pools.add(pool);
             targetDataSources.put(tenantId, pool);
             return pool;
@@ -494,14 +487,14 @@ class LiquibaseMigrationFlowIntegrationTest {
 
         Set<String> migrateAll(Map<String, TenantDatabaseProperties> tenants) {
             try (MigrationSession session = resolver.openSession()) {
-                Set<String> failedDatabases = infrastructureRunner.runInfrastructureMigrations(tenants, session);
-                return tenantRunner.migrateAllTenants(tenants, failedDatabases, session);
+                infrastructureRunner.runInfrastructureMigrations(tenants, session);
+                return tenantRunner.migrateAllTenants(tenants, session);
             }
         }
 
         Set<String> migrateTenantsOnly(Map<String, TenantDatabaseProperties> tenants) {
             try (MigrationSession session = resolver.openSession()) {
-                return tenantRunner.migrateAllTenants(tenants, Set.of(), session);
+                return tenantRunner.migrateAllTenants(tenants, session);
             }
         }
 

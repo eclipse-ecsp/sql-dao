@@ -45,15 +45,12 @@ import org.junit.jupiter.api.Test;
 import org.springframework.core.io.DefaultResourceLoader;
 import java.sql.Connection;
 import java.sql.SQLException;
-import java.sql.Statement;
-import java.util.List;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.mockito.ArgumentMatchers.anyString;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.never;
 import static org.mockito.Mockito.verify;
-import static org.mockito.Mockito.when;
 
 /**
  * Tests for {@link LiquibaseMigrationService} behavior that needs no database.
@@ -63,7 +60,6 @@ class LiquibaseMigrationServiceTest {
     private SqlDaoLiquibaseProperties properties;
     private LiquibaseMigrationService service;
     private Connection connection;
-    private Statement statement;
 
     @BeforeEach
     void setUp() throws SQLException {
@@ -71,8 +67,6 @@ class LiquibaseMigrationServiceTest {
         properties.setChangeLog("db/changelog/db.changelog-tenant.xml");
         service = new LiquibaseMigrationService(properties, new DefaultResourceLoader());
         connection = mock(Connection.class);
-        statement = mock(Statement.class);
-        when(connection.createStatement()).thenReturn(statement);
     }
 
     @Test
@@ -82,32 +76,27 @@ class LiquibaseMigrationServiceTest {
     }
 
     @Test
-    void buildsQuotedSearchPath() {
-        assertEquals("SET search_path TO \"tenant1\", \"public\"",
-                SchemaProvisioningService.setSearchPath(List.of("tenant1", "public")));
-    }
-
-    @Test
-    void setsTenantThenSharedSearchPathBeforeLiquibaseAndWrapsFailures() throws SQLException {
+    void setsTenantSchemaBeforeLiquibaseAndWrapsFailures() throws SQLException {
+        String changeLog = properties.getChangeLog();
         MigrationException exception = assertThrows(MigrationException.class,
-                () -> service.runMigrations(connection, "t1", "tenant1", properties.getChangeLog()));
-        verify(statement).execute("SET search_path TO \"tenant1\", \"public\"");
+                () -> service.runMigrations(connection, "t1", "tenant1", changeLog));
+        verify(connection).setSchema("tenant1");
         assertEquals(MigrationErrorCode.MIGRATION_FAILED, exception.getErrorCode());
         assertEquals("t1", exception.getTenantId());
     }
 
     @Test
-    void phaseOneSearchPathIsOnlyTheSharedSchema() throws SQLException {
+    void phaseOneUsesTheSharedSchema() throws SQLException {
         assertThrows(MigrationException.class,
                 () -> service.runPublicMigrations(connection, "public", "db/changelog/db.changelog-public.xml"));
-        verify(statement).execute("SET search_path TO \"public\"");
+        verify(connection).setSchema("public");
     }
 
     @Test
-    void tenantWithoutSchemaKeepsItsSearchPath() throws SQLException {
-        assertThrows(MigrationException.class,
-                () -> service.runMigrations(connection, "t1", null, properties.getChangeLog()));
-        verify(statement, never()).execute(anyString());
+    void tenantWithoutSchemaKeepsItsDefaultSchema() throws SQLException {
+        String changeLog = properties.getChangeLog();
+        assertThrows(MigrationException.class, () -> service.runMigrations(connection, "t1", null, changeLog));
+        verify(connection, never()).setSchema(anyString());
     }
 
     @Test

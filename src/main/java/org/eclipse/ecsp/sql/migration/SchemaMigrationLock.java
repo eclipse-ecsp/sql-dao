@@ -40,6 +40,8 @@
 package org.eclipse.ecsp.sql.migration;
 
 import com.zaxxer.hikari.HikariDataSource;
+import org.apache.commons.lang3.StringUtils;
+import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.migration.MigrationException.MigrationErrorCode;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -49,7 +51,6 @@ import java.sql.Connection;
 import java.sql.PreparedStatement;
 import java.sql.ResultSet;
 import java.sql.SQLException;
-import java.sql.Statement;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -69,9 +70,6 @@ public class SchemaMigrationLock {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(SchemaMigrationLock.class);
     private static final long POLL_INTERVAL_MILLIS = 500L;
-    private static final String TRY_LOCK_SQL = "SELECT pg_try_advisory_lock(?, hashtext(?))";
-    private static final String UNLOCK_SQL = "SELECT pg_advisory_unlock(?, hashtext(?))";
-    private static final String CURRENT_SCHEMA_SQL = "SELECT current_schema()";
     private static final int NAMESPACE_PARAMETER = 1;
     private static final int SCHEMA_PARAMETER = 2;
 
@@ -85,9 +83,9 @@ public class SchemaMigrationLock {
          * Runs the work.
          *
          * @param connection the locked migration connection
-         * @throws Exception on failure
+         * @throws SQLException on a database access failure
          */
-        void execute(Connection connection) throws Exception;
+        void execute(Connection connection) throws SQLException;
     }
 
     /**
@@ -105,7 +103,7 @@ public class SchemaMigrationLock {
             LockedWork work) {
         Connection connection = borrow(dataSource, tenantId);
         try {
-            String lockSchema = schema != null ? schema : currentSchema(connection);
+            String lockSchema = schema != null ? schema : StringUtils.defaultString(connection.getSchema());
             acquire(connection, tenantId, lockSchema, timeoutSeconds);
             try {
                 work.execute(connection);
@@ -115,8 +113,8 @@ public class SchemaMigrationLock {
         } catch (MigrationException e) {
             throw e;
         } catch (Exception e) {
-            throw new MigrationException("Migration failed for " + describe(tenantId, schema) + ": "
-                    + e.getMessage(), tenantId, MigrationErrorCode.MIGRATION_FAILED, e);
+            throw new MigrationException(String.format(MigrationConstants.MSG_MIGRATION_FAILED_FOR,
+                    describe(tenantId, schema), e.getMessage()), tenantId, MigrationErrorCode.MIGRATION_FAILED, e);
         } finally {
             evict(dataSource, connection);
         }
@@ -138,20 +136,21 @@ public class SchemaMigrationLock {
             while (!tryLock(connection, schema)) {
                 long remainingMillis = TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime());
                 if (remainingMillis <= 0) {
-                    throw new MigrationException("Timed out after " + timeoutSeconds + "s waiting for the migration "
-                            + "lock of " + describe(tenantId, schema), tenantId,
-                            MigrationErrorCode.LOCK_ACQUISITION_FAILED);
+                    throw new MigrationException(String.format(MigrationConstants.MSG_LOCK_TIMEOUT, timeoutSeconds,
+                            describe(tenantId, schema)), tenantId, MigrationErrorCode.LOCK_ACQUISITION_FAILED);
                 }
                 Thread.sleep(Math.min(POLL_INTERVAL_MILLIS, remainingMillis));
             }
-            LOGGER.debug("Acquired migration lock for {}", describe(tenantId, schema));
+            LOGGER.debug(MigrationConstants.LOG_LOCK_ACQUIRED, describe(tenantId, schema));
         } catch (SQLException e) {
-            throw new MigrationException("Failed to acquire the migration lock of " + describe(tenantId, schema),
+            throw new MigrationException(
+                    String.format(MigrationConstants.MSG_LOCK_ACQUISITION_FAILED, describe(tenantId, schema)),
                     tenantId, MigrationErrorCode.LOCK_ACQUISITION_FAILED, e);
         } catch (InterruptedException e) {
             Thread.currentThread().interrupt();
-            throw new MigrationException("Interrupted while waiting for the migration lock of "
-                    + describe(tenantId, schema), tenantId, MigrationErrorCode.LOCK_ACQUISITION_FAILED, e);
+            throw new MigrationException(
+                    String.format(MigrationConstants.MSG_LOCK_WAIT_INTERRUPTED, describe(tenantId, schema)),
+                    tenantId, MigrationErrorCode.LOCK_ACQUISITION_FAILED, e);
         }
     }
 
@@ -166,19 +165,18 @@ public class SchemaMigrationLock {
             if (!connection.getAutoCommit()) {
                 connection.rollback();
             }
-            try (PreparedStatement statement = connection.prepareStatement(UNLOCK_SQL)) {
+            try (PreparedStatement statement = connection.prepareStatement(MigrationConstants.UNLOCK_SQL)) {
                 statement.setInt(NAMESPACE_PARAMETER, LOCK_NAMESPACE);
                 statement.setString(SCHEMA_PARAMETER, schema);
                 statement.execute();
             }
         } catch (SQLException e) {
-            LOGGER.warn("Could not release the migration lock of schema {}; evicting the connection releases it",
-                    schema, e);
+            LOGGER.warn(MigrationConstants.LOG_LOCK_RELEASE_FAILED, schema, e);
         }
     }
 
     private static boolean tryLock(Connection connection, String schema) throws SQLException {
-        try (PreparedStatement statement = connection.prepareStatement(TRY_LOCK_SQL)) {
+        try (PreparedStatement statement = connection.prepareStatement(MigrationConstants.TRY_LOCK_SQL)) {
             statement.setInt(NAMESPACE_PARAMETER, LOCK_NAMESPACE);
             statement.setString(SCHEMA_PARAMETER, schema);
             try (ResultSet resultSet = statement.executeQuery()) {
@@ -187,19 +185,12 @@ public class SchemaMigrationLock {
         }
     }
 
-    private static String currentSchema(Connection connection) throws SQLException {
-        try (Statement statement = connection.createStatement();
-                ResultSet resultSet = statement.executeQuery(CURRENT_SCHEMA_SQL)) {
-            String schema = resultSet.next() ? resultSet.getString(1) : null;
-            return schema != null ? schema : "";
-        }
-    }
-
     private static Connection borrow(DataSource dataSource, String tenantId) {
         try {
             return dataSource.getConnection();
         } catch (SQLException e) {
-            throw new MigrationException("Failed to obtain a migration connection for " + describe(tenantId, null),
+            throw new MigrationException(
+                    String.format(MigrationConstants.MSG_CONNECTION_FAILED, describe(tenantId, null)),
                     tenantId, MigrationErrorCode.MIGRATION_FAILED, e);
         }
     }
@@ -212,12 +203,14 @@ public class SchemaMigrationLock {
                 connection.close();
             }
         } catch (Exception e) {
-            LOGGER.warn("Could not evict the migration connection", e);
+            LOGGER.warn(MigrationConstants.LOG_EVICTION_FAILED, e);
         }
     }
 
     static String describe(String tenantId, String schema) {
-        String target = tenantId != null ? "tenant " + tenantId : "shared schema";
-        return schema != null && !schema.isEmpty() ? target + " (schema " + schema + ")" : target;
+        String target = tenantId != null ? String.format(MigrationConstants.TARGET_TENANT_FORMAT, tenantId)
+                : MigrationConstants.TARGET_SHARED_SCHEMA;
+        return schema != null && !schema.isEmpty()
+                ? String.format(MigrationConstants.TARGET_WITH_SCHEMA_FORMAT, target, schema) : target;
     }
 }

@@ -43,6 +43,7 @@ import com.zaxxer.hikari.HikariConfig;
 import com.zaxxer.hikari.HikariDataSource;
 import org.apache.commons.lang3.StringUtils;
 import org.eclipse.ecsp.sql.authentication.CredentialsProvider;
+import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.dao.utils.SqlDaoUtils;
 import org.eclipse.ecsp.sql.migration.MigrationException.MigrationErrorCode;
 import org.eclipse.ecsp.sql.migration.SqlDaoLiquibaseProperties.AdminDataSourceProperties;
@@ -75,11 +76,6 @@ import java.util.stream.Collectors;
 public class MigrationDataSourceResolver implements DisposableBean {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(MigrationDataSourceResolver.class);
-    private static final String ADMIN_POOL_PREFIX = "sqldao-migration-admin-";
-    private static final String POSTGRES_PREFIX = "jdbc:postgresql:";
-    private static final String AUTHORITY_PREFIX = "//";
-    private static final String DEFAULT_HOST = "localhost";
-    private static final String DEFAULT_PORT = "5432";
 
     private final SqlDaoLiquibaseProperties properties;
     private final SqlDaoUtils utils;
@@ -129,7 +125,7 @@ public class MigrationDataSourceResolver implements DisposableBean {
     public Optional<String> findAliasByUrl(String jdbcUrl) {
         String key = normalizeJdbcUrl(jdbcUrl);
         return this.properties.getAdmin().entrySet().stream()
-                .filter(entry -> key.equals(normalizeJdbcUrl(entry.getValue().getJdbcUrl())))
+                .filter(entry -> key.equals(normalizeAdminUrl(entry.getKey(), entry.getValue().getJdbcUrl())))
                 .map(Map.Entry::getKey)
                 .sorted()
                 .findFirst();
@@ -138,14 +134,22 @@ public class MigrationDataSourceResolver implements DisposableBean {
     /**
      * Groups tenants by normalized JDBC URL and resolves the Phase 1 admin alias by matching the database URL.
      *
+     * <p>A tenant whose JDBC URL cannot be normalized, because it has no host or port, is logged and left out, so
+     * that it does not stop Phase 1 for the other databases.
+     *
      * @param tenants the tenants by identifier
      * @return the distinct databases, sorted by key
      */
     public List<DatabaseTarget> distinctDatabases(Map<String, TenantDatabaseProperties> tenants) {
         Map<String, List<Map.Entry<String, TenantDatabaseProperties>>> byDatabase = new TreeMap<>();
-        new TreeMap<>(tenants).entrySet().forEach(entry -> byDatabase
-                .computeIfAbsent(normalizeJdbcUrl(entry.getValue().getJdbcUrl()), key -> new ArrayList<>())
-                .add(entry));
+        new TreeMap<>(tenants).entrySet().forEach(entry -> {
+            try {
+                byDatabase.computeIfAbsent(normalizeJdbcUrl(entry.getValue().getJdbcUrl()), key -> new ArrayList<>())
+                        .add(entry);
+            } catch (MigrationException e) {
+                LOGGER.error(MigrationConstants.LOG_TENANT_LEFT_OUT_OF_PHASE_ONE, entry.getKey(), e.getMessage());
+            }
+        });
         List<DatabaseTarget> targets = new ArrayList<>();
         byDatabase.forEach((key, entries) -> targets.add(toTarget(key, entries)));
         return targets;
@@ -157,9 +161,12 @@ public class MigrationDataSourceResolver implements DisposableBean {
      * @param tenantId the tenant identifier
      * @param tenantProperties the tenant properties
      * @return the tenant's database
+     * @throws MigrationException with {@link MigrationErrorCode#INVALID_CONFIGURATION} if the JDBC URL has no host
+     *         or port
      */
     public DatabaseTarget databaseOf(String tenantId, TenantDatabaseProperties tenantProperties) {
-        return distinctDatabases(Map.of(tenantId, tenantProperties)).get(0);
+        return toTarget(normalizeJdbcUrl(tenantProperties.getJdbcUrl()),
+                List.of(Map.entry(tenantId, tenantProperties)));
     }
 
     private DatabaseTarget toTarget(String key, List<Map.Entry<String, TenantDatabaseProperties>> entries) {
@@ -180,11 +187,11 @@ public class MigrationDataSourceResolver implements DisposableBean {
         HikariConfig config = adminPoolConfig(alias);
         try {
             HikariDataSource pool = new HikariDataSource(config);
-            LOGGER.info("Created migration admin pool for alias {} (max {} connections)", alias,
+            LOGGER.info(MigrationConstants.LOG_ADMIN_POOL_CREATED, alias,
                     config.getMaximumPoolSize());
             return pool;
         } catch (RuntimeException e) {
-            throw new MigrationException("Failed to create the migration admin pool for alias '" + alias + "'",
+            throw new MigrationException(String.format(MigrationConstants.MSG_ADMIN_POOL_CREATION_FAILED, alias),
                     null, MigrationErrorCode.MIGRATION_FAILED, e);
         }
     }
@@ -192,8 +199,8 @@ public class MigrationDataSourceResolver implements DisposableBean {
     HikariConfig adminPoolConfig(String alias) {
         AdminDataSourceProperties admin = this.properties.getAdmin().get(alias);
         if (admin == null) {
-            throw new MigrationException("Unknown admin alias '" + alias + "' (sqldao.liquibase.admin." + alias
-                    + ".jdbc-url is not set)", null, MigrationErrorCode.INVALID_CONFIGURATION);
+            throw new MigrationException(String.format(MigrationConstants.MSG_UNKNOWN_ADMIN_ALIAS, alias, alias),
+                    null, MigrationErrorCode.INVALID_CONFIGURATION);
         }
         HikariConfig config = new HikariConfig();
         config.setJdbcUrl(admin.getJdbcUrl());
@@ -202,7 +209,7 @@ public class MigrationDataSourceResolver implements DisposableBean {
         // Every parallel migration holds one admin connection for its whole run; a smaller pool would make
         // workers queue and fail with a connection timeout.
         config.setMaximumPoolSize(Math.max(admin.getMaxPoolSize(), this.properties.getParallelism()));
-        config.setPoolName(ADMIN_POOL_PREFIX + alias);
+        config.setPoolName(MigrationConstants.ADMIN_POOL_PREFIX + alias);
         applyCredentials(config, alias, admin);
         return config;
     }
@@ -220,7 +227,7 @@ public class MigrationDataSourceResolver implements DisposableBean {
             config.setUsername(provider.getUserName());
             config.setPassword(provider.getPassword());
         } catch (RuntimeException e) {
-            throw new MigrationException("Failed to load admin credentials for alias '" + alias + "'",
+            throw new MigrationException(String.format(MigrationConstants.MSG_ADMIN_CREDENTIALS_FAILED, alias),
                     null, MigrationErrorCode.MIGRATION_FAILED, e);
         }
     }
@@ -237,53 +244,79 @@ public class MigrationDataSourceResolver implements DisposableBean {
     /**
      * Reduces a PostgreSQL JDBC URL to {@code host:port/database}, so that tenants of one database can be grouped.
      *
-     * <p>Query parameters are stripped, hosts are lower-cased, a missing port defaults to {@code 5432}, and
-     * multi-host URLs use the sorted host list. De-duplication is an optimization: two URLs for the same database
-     * that normalize differently only cause a second, no-op Phase 1 run.
-     *
+     * <p>Query parameters are stripped, hosts are lower-cased, and multi-host URLs use the sorted host list. Every
+     * host must state its port; nothing is defaulted. De-duplication is an optimization: two URLs for the same
+     * database that normalize differently only cause a second, no-op Phase 1 run.
      *
      * @param jdbcUrl the JDBC URL, may be {@code null}
      * @return {@code host:port[,host:port...]/database}, or an empty string for a blank URL
+     * @throws MigrationException with {@link MigrationErrorCode#INVALID_CONFIGURATION} if a PostgreSQL URL has no
+     *         host, or a host has no port
      */
     public static String normalizeJdbcUrl(String jdbcUrl) {
         if (StringUtils.isBlank(jdbcUrl)) {
-            return "";
+            return MigrationConstants.EMPTY;
         }
-        String url = StringUtils.substringBefore(jdbcUrl.trim(), "?");
-        if (!url.regionMatches(true, 0, POSTGRES_PREFIX, 0, POSTGRES_PREFIX.length())) {
+        String url = StringUtils.substringBefore(jdbcUrl.trim(), MigrationConstants.QUERY_SEPARATOR);
+        if (!url.regionMatches(true, 0, MigrationConstants.POSTGRES_PREFIX, 0,
+                MigrationConstants.POSTGRES_PREFIX.length())) {
             return url.toLowerCase(Locale.ROOT);
         }
-        String rest = url.substring(POSTGRES_PREFIX.length());
-        if (!rest.startsWith(AUTHORITY_PREFIX)) {
-            return DEFAULT_HOST + ":" + DEFAULT_PORT + "/" + StringUtils.removeStart(rest, "/");
+        String rest = url.substring(MigrationConstants.POSTGRES_PREFIX.length());
+        if (!rest.startsWith(MigrationConstants.AUTHORITY_PREFIX)) {
+            throw invalidUrl(url, MigrationConstants.REASON_NO_HOST_AND_PORT);
         }
-        String authority = rest.substring(AUTHORITY_PREFIX.length());
-        String hosts = StringUtils.substringBefore(authority, "/");
-        String database = authority.contains("/") ? StringUtils.substringAfter(authority, "/") : "";
-        return normalizeHosts(hosts) + "/" + database;
+        String authority = rest.substring(MigrationConstants.AUTHORITY_PREFIX.length());
+        String hosts = StringUtils.substringBefore(authority, MigrationConstants.SLASH);
+        String database = authority.contains(MigrationConstants.SLASH)
+                ? StringUtils.substringAfter(authority, MigrationConstants.SLASH) : MigrationConstants.EMPTY;
+        return normalizeHosts(url, hosts) + MigrationConstants.SLASH + database;
     }
 
-    private static String normalizeHosts(String hosts) {
-        String normalized = Arrays.stream(hosts.split(","))
+    private static String normalizeHosts(String url, String hosts) {
+        String normalized = Arrays.stream(hosts.split(MigrationConstants.COMMA))
                 .map(String::trim)
                 .filter(host -> !host.isEmpty())
-                .map(MigrationDataSourceResolver::normalizeHost)
+                .map(host -> normalizeHost(url, host))
                 .sorted()
-                .collect(Collectors.joining(","));
-        return normalized.isEmpty() ? DEFAULT_HOST + ":" + DEFAULT_PORT : normalized;
+                .collect(Collectors.joining(MigrationConstants.COMMA));
+        if (normalized.isEmpty()) {
+            throw invalidUrl(url, MigrationConstants.REASON_NO_HOST_AND_PORT);
+        }
+        return normalized;
     }
 
-    private static String normalizeHost(String hostAndPort) {
+    private static String normalizeHost(String url, String hostAndPort) {
         String value = hostAndPort.toLowerCase(Locale.ROOT);
         // IPv6 hosts are bracketed; look for the port separator after the closing bracket.
-        int searchFrom = value.startsWith("[") ? Math.max(value.indexOf(']'), 0) : 0;
+        int searchFrom = value.startsWith(MigrationConstants.OPEN_BRACKET) ? Math.max(value.indexOf(']'), 0) : 0;
         int portSeparator = value.indexOf(':', searchFrom);
         if (portSeparator < 0) {
-            return value + ":" + DEFAULT_PORT;
+            throw invalidUrl(url, String.format(MigrationConstants.REASON_HOST_WITHOUT_PORT, hostAndPort));
         }
         String host = value.substring(0, portSeparator);
         String port = value.substring(portSeparator + 1);
-        return host + ":" + (port.isEmpty() ? DEFAULT_PORT : port);
+        if (host.isEmpty() || port.isEmpty()) {
+            throw invalidUrl(url, String.format(MigrationConstants.REASON_MALFORMED_HOST_AND_PORT, hostAndPort));
+        }
+        return host + MigrationConstants.COLON + port;
+    }
+
+    private static MigrationException invalidUrl(String url, String reason) {
+        return new MigrationException(String.format(MigrationConstants.MSG_INVALID_JDBC_URL, url, reason),
+                null, MigrationErrorCode.INVALID_CONFIGURATION);
+    }
+
+    /**
+     * Normalizes an admin alias URL for matching. An unusable URL matches nothing; startup validation reports it.
+     */
+    private static String normalizeAdminUrl(String alias, String jdbcUrl) {
+        try {
+            return normalizeJdbcUrl(jdbcUrl);
+        } catch (MigrationException e) {
+            LOGGER.error(MigrationConstants.LOG_ADMIN_ALIAS_CANNOT_MATCH, alias, e.getMessage());
+            return null;
+        }
     }
 
     /**
@@ -350,8 +383,9 @@ public class MigrationDataSourceResolver implements DisposableBean {
          */
         public DataSource resolveForDatabase(DatabaseTarget target) {
             if (target.adminAlias() == null) {
-                throw new MigrationException("No admin alias resolves for database " + target.key()
-                        + "; Phase 1 never runs on a tenant pool", null, MigrationErrorCode.INVALID_CONFIGURATION);
+                throw new MigrationException(
+                        String.format(MigrationConstants.MSG_NO_ADMIN_ALIAS_FOR_DATABASE, target.key()), null,
+                        MigrationErrorCode.INVALID_CONFIGURATION);
             }
             return adminPool(target.adminAlias());
         }
@@ -372,8 +406,8 @@ public class MigrationDataSourceResolver implements DisposableBean {
 
         private static DataSource requireTenantPool(String tenantId, DataSource tenantPool) {
             if (tenantPool == null) {
-                throw new MigrationException("Tenant " + tenantId + " has no datasource to migrate with, because its "
-                        + "datasource failed to initialize", tenantId, MigrationErrorCode.MIGRATION_FAILED);
+                throw new MigrationException(String.format(MigrationConstants.MSG_TENANT_WITHOUT_DATASOURCE, tenantId),
+                        tenantId, MigrationErrorCode.MIGRATION_FAILED);
             }
             return tenantPool;
         }

@@ -78,7 +78,7 @@ class MigrationDataSourceResolverTest {
     @BeforeEach
     void setUp() {
         properties = new SqlDaoLiquibaseProperties();
-        properties.getAdmin().put("ordersdb", admin("jdbc:postgresql://DB-A-HOST/orders_db?sslmode=require"));
+        properties.getAdmin().put("ordersdb", admin("jdbc:postgresql://DB-A-HOST:5432/orders_db?sslmode=require"));
         properties.getAdmin().put("billingdb", admin(DB_B));
         resolver = new RecordingResolver(properties);
     }
@@ -96,7 +96,7 @@ class MigrationDataSourceResolverTest {
     @Test
     void sessionFallsBackToTenantPool() {
         DataSource tenantPool = mock(DataSource.class);
-        TenantDatabaseProperties tenant = tenant("jdbc:postgresql://other/db", "tenant1");
+        TenantDatabaseProperties tenant = tenant("jdbc:postgresql://other:5432/db", "tenant1");
         try (MigrationSession session = resolver.openSession()) {
             assertSame(tenantPool, session.resolve("t1", tenant, tenantPool));
         }
@@ -104,7 +104,7 @@ class MigrationDataSourceResolverTest {
 
     @Test
     void sessionFailsWhenTenantHasNoPool() {
-        TenantDatabaseProperties tenant = tenant("jdbc:postgresql://other/db", "tenant1");
+        TenantDatabaseProperties tenant = tenant("jdbc:postgresql://other:5432/db", "tenant1");
         try (MigrationSession session = resolver.openSession()) {
             MigrationException exception = assertThrows(MigrationException.class,
                     () -> session.resolve("t1", tenant, null));
@@ -148,7 +148,7 @@ class MigrationDataSourceResolverTest {
 
     @Test
     void phaseOneNeverFallsBackToTenantPool() {
-        DatabaseTarget target = new DatabaseTarget("other:5432/db", "jdbc:postgresql://other/db", List.of("t1"),
+        DatabaseTarget target = new DatabaseTarget("other:5432/db", "jdbc:postgresql://other:5432/db", List.of("t1"),
                 null);
         try (MigrationSession session = resolver.openSession()) {
             MigrationException exception = assertThrows(MigrationException.class,
@@ -203,29 +203,44 @@ class MigrationDataSourceResolverTest {
     }
 
     @Test
-    void defaultsMissingPort() {
-        assertEquals("db-host:5432/appdb", normalizeJdbcUrl("jdbc:postgresql://db-host/appdb"));
+    void rejectsMissingPort() {
+        MigrationException exception = assertThrows(MigrationException.class,
+                () -> normalizeJdbcUrl("jdbc:postgresql://db-host/appdb"));
+        assertEquals(MigrationErrorCode.INVALID_CONFIGURATION, exception.getErrorCode());
+        assertThrows(MigrationException.class, () -> normalizeJdbcUrl("jdbc:postgresql://db-host:/appdb"));
+        assertThrows(MigrationException.class, () -> normalizeJdbcUrl("jdbc:postgresql://:5432/appdb"));
     }
 
     @Test
     void sortsMultipleHosts() {
-        assertEquals("h1:5432,h2:5433/appdb", normalizeJdbcUrl("jdbc:postgresql://H2:5433,h1/appdb"));
+        assertEquals("h1:5432,h2:5433/appdb", normalizeJdbcUrl("jdbc:postgresql://H2:5433,h1:5432/appdb"));
+        assertThrows(MigrationException.class, () -> normalizeJdbcUrl("jdbc:postgresql://h1:5432,h2/appdb"));
     }
 
     @Test
     void keepsBracketedIpv6Hosts() {
         assertEquals("[::1]:5433/appdb", normalizeJdbcUrl("jdbc:postgresql://[::1]:5433/appdb"));
-        assertEquals("[::1]:5432/appdb", normalizeJdbcUrl("jdbc:postgresql://[::1]/appdb"));
+        assertThrows(MigrationException.class, () -> normalizeJdbcUrl("jdbc:postgresql://[::1]/appdb"));
     }
 
     @Test
-    void defaultsHostForUrlWithoutAuthority() {
-        assertEquals("localhost:5432/appdb", normalizeJdbcUrl("jdbc:postgresql:appdb"));
+    void rejectsUrlWithoutHostAndPort() {
+        assertThrows(MigrationException.class, () -> normalizeJdbcUrl("jdbc:postgresql:appdb"));
+        assertThrows(MigrationException.class, () -> normalizeJdbcUrl("jdbc:postgresql:///appdb"));
+    }
+
+    @Test
+    void tenantWithUnusableUrlIsLeftOutOfPhaseOne() {
+        Map<String, TenantDatabaseProperties> tenants = new HashMap<>();
+        tenants.put("good", tenant(DB_A, "good"));
+        tenants.put("bad", tenant("jdbc:postgresql://db-a-host/orders_db", "bad"));
+        assertEquals(List.of("good"), resolver.distinctDatabases(tenants).get(0).tenantIds());
+        assertEquals(1, resolver.distinctDatabases(tenants).size());
     }
 
     @Test
     void keepsDatabaseNameCase() {
-        assertEquals("db-host:5432/AppDb", normalizeJdbcUrl("jdbc:postgresql://db-host/AppDb"));
+        assertEquals("db-host:5432/AppDb", normalizeJdbcUrl("jdbc:postgresql://db-host:5432/AppDb"));
     }
 
     @Test
@@ -236,7 +251,7 @@ class MigrationDataSourceResolverTest {
 
     @Test
     void differentSpellingsOfOneDatabaseMatch() {
-        assertEquals(normalizeJdbcUrl("jdbc:postgresql://db-host/appdb"),
+        assertEquals(normalizeJdbcUrl("jdbc:postgresql://db-host:5432/appdb"),
                 normalizeJdbcUrl("JDBC:POSTGRESQL://DB-HOST:5432/appdb?currentSchema=x"));
     }
 

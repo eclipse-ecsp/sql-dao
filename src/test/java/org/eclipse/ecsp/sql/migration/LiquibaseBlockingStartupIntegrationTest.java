@@ -65,7 +65,7 @@ import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * The whole application context with Liquibase enabled in {@code blocking} mode: startup ordering, the search path of
+ * The whole application context with Liquibase enabled in {@code blocking} mode: startup ordering, the schema of
  * the tenant pools, the routing datasource, and runtime onboarding and removal of tenants.
  */
 @ExtendWith(SpringExtension.class)
@@ -113,8 +113,6 @@ class LiquibaseBlockingStartupIntegrationTest extends LiquibaseSpringTestSupport
 
         assertEquals("spring_a", tenantA.queryForObject("SELECT current_schema()", String.class));
         assertEquals(1, tenantA.queryForObject("SELECT count(*) FROM customers", Integer.class));
-        assertEquals(1, tenantA.queryForObject("SELECT count(*) FROM customers WHERE name % 'seed'", Integer.class),
-                "pg_trgm from Phase 1 must resolve unqualified through the tenant pool's search path");
     }
 
     @Test
@@ -180,17 +178,6 @@ class LiquibaseBlockingStartupIntegrationTest extends LiquibaseSpringTestSupport
         assertFalse(targetDataSources.containsKey("tenantc"));
         assertFalse(tenantConfigMap.containsKey("tenantc"));
         assertEquals(TENANT_CHANGESETS, count("spring_c.databasechangelog"), "removal never drops the schema");
-    }
-
-    @Test
-    void onboardingRejectsTenantUrlThatCarriesCurrentSchema() throws Exception {
-        TenantDatabaseProperties tenant = tenantProperties(postgres.getJdbcUrl() + "&currentSchema=other",
-                "spring_d", "springDPool");
-
-        assertFalse(tenantAwareDataSource.addOrUpdateTenantDataSource("tenantd", tenant));
-
-        assertFalse(targetDataSources.containsKey("tenantd"));
-        assertFalse(schemaExists("spring_d"), "nothing may be created for a rejected tenant");
     }
 
     @Test

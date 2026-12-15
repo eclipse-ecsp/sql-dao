@@ -42,7 +42,6 @@ package org.eclipse.ecsp.sql.multitenancy;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.locks.Lock;
@@ -161,16 +160,21 @@ public class TenantAwareDataSource {
         }
 
         TenantMigrationRunner migrationRunner = migrationRunner();
+        Lock tenantLock = migrationRunner != null ? migrationRunner.tenantLock(tenantId) : null;
+        if (tenantLock != null) {
+            tenantLock.lock();
+        }
         try {
-            if (migrationRunner == null) {
-                synchronized (this) {
-                    return performAddOrUpdate(tenantId, tenantDatabaseProperties);
-                }
+            synchronized (this) {
+                return performAddOrUpdate(tenantId, tenantDatabaseProperties, migrationRunner);
             }
-            return performAddOrUpdateWithMigration(tenantId, tenantDatabaseProperties, migrationRunner);
         } catch (Exception exception) {
             logger.log(Level.SEVERE, "Error adding or update tenant datasource for " + tenantId + ": " + exception.getMessage());
             throw new SqlDaoException("Error adding or update tenant datasource for " + tenantId, exception);
+        } finally {
+            if (tenantLock != null) {
+                tenantLock.unlock();
+            }
         }
     }
 
@@ -262,63 +266,17 @@ public class TenantAwareDataSource {
     }
 
     /**
-     * Performs the actual add or update operation.
-     * 
+     * Performs the actual add or update operation. The new pool is created first and, when Liquibase is enabled,
+     * the tenant is migrated on it before its route is published. A failed migration is logged and the tenant is
+     * registered anyway. Until the route is published, any failure restores the previous credentials provider and
+     * closes the new pool.
+     *
      * @param tenantId The normalized tenant identifier
      * @param tenantDatabaseProperties The database properties
+     * @param migrationRunner The migration runner, or {@code null} when Liquibase is disabled
      * @return true if operation succeeded, false otherwise
      */
-    private boolean performAddOrUpdate(String tenantId, TenantDatabaseProperties tenantDatabaseProperties)
-        throws InterruptedException, SQLException {
-
-        // Create new datasource
-        Optional<DataSource> newDataSource = createDataSource(tenantId, tenantDatabaseProperties);
-        if (!newDataSource.isPresent()) {
-            return false;
-        }
-
-        // Get existing datasource before replacement
-        Optional<DataSource> existingDataSource = Optional.ofNullable(
-            (DataSource) targetDataSources.get(tenantId));
-
-        // Update datasource map
-        updateDataSourceMap(tenantId, newDataSource.get());
-
-        // Refresh routing
-        refreshTenantRoutingDataSource();
-
-        // Clean up old datasource
-        existingDataSource.ifPresent(ds -> closeConnection(ds, tenantId));
-        // Update multi-tenant properties
-        tenantConfigMap.put(tenantId, tenantDatabaseProperties);
-        logger.info("Successfully added/updated datasource for tenant: " + tenantId);
-        return true;
-    }
-
-    /**
-     * Adds or updates a tenant with Liquibase enabled. Configuration errors are always rejected.
-     */
-    private boolean performAddOrUpdateWithMigration(String tenantId, TenantDatabaseProperties tenantDatabaseProperties,
-            TenantMigrationRunner migrationRunner) throws InterruptedException, SQLException {
-        List<String> configurationErrors = migrationRunner.validateTenant(tenantId, tenantDatabaseProperties);
-        if (!configurationErrors.isEmpty()) {
-            logger.warning("Rejected tenant " + tenantId + ": " + configurationErrors);
-            return false;
-        }
-        Lock tenantLock = migrationRunner.tenantLock(tenantId);
-        tenantLock.lock();
-        try {
-            return migrateAndSwap(tenantId, tenantDatabaseProperties, migrationRunner);
-        } finally {
-            tenantLock.unlock();
-        }
-    }
-
-    /**
-     * Creates the new pool unregistered, migrates the tenant on it, and only then swaps the route. Until the swap,
-     * any failure restores the previous credentials provider and closes the new pool.
-     */
-    private boolean migrateAndSwap(String tenantId, TenantDatabaseProperties tenantDatabaseProperties,
+    private boolean performAddOrUpdate(String tenantId, TenantDatabaseProperties tenantDatabaseProperties,
             TenantMigrationRunner migrationRunner) throws InterruptedException, SQLException {
         CredentialsProvider previousProvider = postgresDbConfig.findCredentialsProvider(tenantId).orElse(null);
         DataSource newDataSource = null;
@@ -328,14 +286,22 @@ public class TenantAwareDataSource {
             if (newDataSource == null) {
                 return false;
             }
-            testConnection(tenantId, newDataSource);
-            boolean migrated = migrationRunner.migrateTenant(tenantId, tenantDatabaseProperties, newDataSource);
-            if (!migrated) {
-                logger.warning("Migration failed for tenant " + tenantId + "; registering it anyway");
+            if (migrationRunner != null) {
+                testConnection(tenantId, newDataSource);
+                if (!migrationRunner.migrateTenant(tenantId, tenantDatabaseProperties, newDataSource)) {
+                    logger.warning(String.format("Migration failed for tenant %s; registering it anyway", tenantId));
+                }
             }
-            Optional<DataSource> previousDataSource = swapRoute(tenantId, tenantDatabaseProperties, newDataSource);
+
+            // Get existing datasource before replacement
+            Optional<DataSource> existingDataSource = Optional.ofNullable(targetDataSources.get(tenantId));
+            updateDataSourceMap(tenantId, newDataSource);
+            refreshTenantRoutingDataSource();
+            tenantConfigMap.put(tenantId, tenantDatabaseProperties);
             registered = true;
-            previousDataSource.ifPresent(ds -> closeConnection(ds, tenantId));
+
+            // Clean up old datasource
+            existingDataSource.ifPresent(ds -> closeConnection(ds, tenantId));
             logger.info("Successfully added/updated datasource for tenant: " + tenantId);
             return true;
         } finally {
@@ -344,20 +310,6 @@ public class TenantAwareDataSource {
                 closeQuietly(newDataSource, tenantId);
             }
         }
-    }
-
-    /**
-     * Publishes the new pool under the routing monitor.
-     *
-     * @return the previous pool, if any
-     */
-    private synchronized Optional<DataSource> swapRoute(String tenantId,
-            TenantDatabaseProperties tenantDatabaseProperties, DataSource newDataSource) {
-        final Optional<DataSource> previousDataSource = Optional.ofNullable(targetDataSources.get(tenantId));
-        updateDataSourceMap(tenantId, newDataSource);
-        refreshTenantRoutingDataSource();
-        tenantConfigMap.put(tenantId, tenantDatabaseProperties);
-        return previousDataSource;
     }
 
     private void testConnection(String tenantId, DataSource dataSource) throws SQLException {

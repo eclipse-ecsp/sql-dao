@@ -42,51 +42,35 @@ package org.eclipse.ecsp.sql.migration;
 import org.eclipse.ecsp.sql.SqlDaoApplication;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.extension.ExtendWith;
-import org.springframework.beans.factory.annotation.Autowired;
-import org.springframework.boot.availability.AvailabilityChangeEvent;
-import org.springframework.boot.availability.ReadinessState;
-import org.springframework.context.ApplicationContext;
 import org.springframework.test.annotation.DirtiesContext;
 import org.springframework.test.context.ContextConfiguration;
 import org.springframework.test.context.TestPropertySource;
 import org.springframework.test.context.junit.jupiter.SpringExtension;
-import java.util.List;
 import java.util.concurrent.TimeUnit;
 import static org.awaitility.Awaitility.await;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 
 /**
- * A failing migration in {@code after-ready} mode: the failure is logged and the application keeps accepting traffic.
+ * A failing migration in {@code async} mode: the failure is logged and the application context keeps running.
  */
 @ExtendWith(SpringExtension.class)
-@ContextConfiguration(classes = {SqlDaoApplication.class, ReadinessRecorder.class})
+@ContextConfiguration(classes = {SqlDaoApplication.class})
 @TestPropertySource(locations = "classpath:application-dao-liquibase-test.properties", properties = {
-    "sqldao.liquibase.startup-mode=after-ready",
+    "sqldao.liquibase.startup-mode=async",
     "sqldao.liquibase.change-log=classpath:db/changelog/db.changelog-flow-failing.xml",
     "sqldao.liquibase.public-change-log="})
 @DirtiesContext(classMode = DirtiesContext.ClassMode.AFTER_CLASS)
-class LiquibaseAfterReadyFailureIntegrationTest extends LiquibaseSpringTestSupport {
+class LiquibaseAsyncFailureIntegrationTest extends LiquibaseSpringTestSupport {
 
     private static final long TIMEOUT_SECONDS = 60L;
     private static final long POLL_MILLIS = 50L;
 
-    @Autowired
-    private ApplicationContext context;
-
-    @Autowired
-    private ReadinessRecorder recorder;
-
     @Test
-    void keepsAcceptingTrafficWhenMigrationsFail() throws Exception {
-        AvailabilityChangeEvent.publish(context, this, ReadinessState.ACCEPTING_TRAFFIC);
-
+    void applicationStartsAndKeepsRunningWhenMigrationsFail() {
         await().atMost(TIMEOUT_SECONDS, TimeUnit.SECONDS).pollInterval(POLL_MILLIS, TimeUnit.MILLISECONDS)
                 .ignoreExceptions().untilAsserted(() -> {
                     assertEquals(1, count("spring_a.databasechangelog"));
                     assertEquals(1, count("spring_b.databasechangelog"));
                 });
-
-        assertEquals(List.of(ReadinessState.ACCEPTING_TRAFFIC), recorder.states(),
-                "a failed migration must not make the application refuse traffic");
     }
 }

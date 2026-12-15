@@ -50,7 +50,6 @@ import javax.sql.DataSource;
 import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HashMap;
-import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.concurrent.locks.ReentrantLock;
@@ -94,7 +93,6 @@ class TenantAwareDataSourceMigrationTest {
         migrationRunner = mock(TenantMigrationRunner.class);
         tenantLock = new CountingLock();
         when(migrationRunner.tenantLock(TENANT)).thenReturn(tenantLock);
-        when(migrationRunner.validateTenant(anyString(), any())).thenReturn(List.of());
         ObjectProvider<TenantMigrationRunner> provider = mock(ObjectProvider.class);
         when(provider.getIfAvailable()).thenReturn(migrationRunner);
 
@@ -142,13 +140,6 @@ class TenantAwareDataSourceMigrationTest {
         verify(postgresDbConfig).cleanupDataSource(previousPool);
         verify(postgresDbConfig, never()).cleanupDataSource(newPool);
         verify(postgresDbConfig, never()).restoreCredentialsProvider(anyString(), any());
-    }
-
-    @Test
-    void configurationErrorsAreRejectedBeforeAnyPoolIsCreated() throws Exception {
-        when(migrationRunner.validateTenant(TENANT, newProperties)).thenReturn(List.of("bad schema"));
-        assertFalse(tenantAwareDataSource.addOrUpdateTenantDataSource(TENANT, newProperties));
-        verify(postgresDbConfig, never()).initDataSource(anyString(), any());
     }
 
     @Test

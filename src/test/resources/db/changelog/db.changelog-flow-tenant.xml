@@ -13,10 +13,9 @@
         </createTable>
     </changeSet>
 
-    <!-- gin_trgm_ops comes from the pg_trgm extension that the public changelog installs; it is deliberately
-         referenced without a schema, so it only resolves when the search path is the tenant schema, then public. -->
+    <!-- gin_trgm_ops comes from the pg_trgm extension that the public changelog installs in the public schema. -->
     <changeSet id="2-name-index" author="sql-dao">
-        <sql>CREATE INDEX customers_name_trgm ON customers USING gin (name gin_trgm_ops)</sql>
+        <sql>CREATE INDEX customers_name_trgm ON customers USING gin (name public.gin_trgm_ops)</sql>
         <rollback>DROP INDEX customers_name_trgm</rollback>
     </changeSet>
 

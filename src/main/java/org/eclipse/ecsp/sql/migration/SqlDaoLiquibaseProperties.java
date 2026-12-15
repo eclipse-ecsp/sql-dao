@@ -75,11 +75,8 @@ public class SqlDaoLiquibaseProperties {
     /** Shared/infrastructure changelog; Phase 1 is skipped when unset. */
     private String publicChangeLog;
 
-    /** Target schema for Phase 1, also placed after the tenant schema on tenant search paths. */
+    /** Target schema for Phase 1; a tenant schema must not equal it. */
     private String publicSchema = MigrationConstants.DEFAULT_PUBLIC_SCHEMA;
-
-    /** Run Phases 1 to 3 at startup. */
-    private boolean runOnStartup = true;
 
     /** When startup migrations run. */
     private StartupMode startupMode = StartupMode.BLOCKING;
@@ -165,7 +162,10 @@ public class SqlDaoLiquibaseProperties {
         /** Migrations run during bean initialization, before beans that depend on database initialization. */
         BLOCKING,
 
-        /** Migrations run on a background thread once the application accepts traffic. */
-        AFTER_READY
+        /**
+         * Migrations start on a background thread during bean initialization and overlap with the rest of the
+         * application startup. Startup code that touches tenant tables may run before they are migrated.
+         */
+        ASYNC
     }
 }

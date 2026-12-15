@@ -40,6 +40,7 @@
 package org.eclipse.ecsp.sql.migration;
 
 import org.apache.commons.lang3.StringUtils;
+import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.migration.MigrationDataSourceResolver.MigrationSession;
 import org.eclipse.ecsp.sql.migration.MigrationException.MigrationErrorCode;
 import org.eclipse.ecsp.sql.multitenancy.TenantDatabaseProperties;
@@ -81,7 +82,6 @@ import java.util.concurrent.locks.ReentrantLock;
 public class TenantMigrationRunner {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(TenantMigrationRunner.class);
-    private static final String WORKER_THREAD_PREFIX = "sqldao-liquibase-tenant-";
 
     private final SqlDaoLiquibaseProperties properties;
     private final MigrationDataSourceResolver resolver;
@@ -89,9 +89,9 @@ public class TenantMigrationRunner {
     private final SchemaProvisioningService provisioningService;
     private final LiquibaseMigrationService liquibaseService;
     private final InfrastructureMigrationRunner infrastructureRunner;
-    private final MigrationConfigurationValidator validator;
     private final MigrationRetryExecutor retryExecutor;
     private final Map<String, DataSource> targetDataSources;
+    private final Map<String, TenantDatabaseProperties> tenantConfigMap;
     private final ConcurrentMap<String, ReentrantLock> tenantLocks = new ConcurrentHashMap<>();
 
     /**
@@ -103,24 +103,26 @@ public class TenantMigrationRunner {
      * @param provisioningService the schema provisioning service
      * @param liquibaseService the Liquibase command runner
      * @param infrastructureRunner the Phase 1 runner, used for runtime onboarding
-     * @param validator the configuration validator
      * @param retryExecutor retries an attempt that failed
      * @param targetDataSources the tenant pools by tenant identifier
+     * @param tenantConfigMap the tenant properties by tenant identifier
      */
     public TenantMigrationRunner(SqlDaoLiquibaseProperties properties, MigrationDataSourceResolver resolver,
             SchemaMigrationLock schemaLock, SchemaProvisioningService provisioningService,
             LiquibaseMigrationService liquibaseService, InfrastructureMigrationRunner infrastructureRunner,
-            MigrationConfigurationValidator validator, MigrationRetryExecutor retryExecutor,
-            @Qualifier("targetDataSources") Map<String, DataSource> targetDataSources) {
+            MigrationRetryExecutor retryExecutor,
+            @Qualifier(MigrationConstants.TARGET_DATA_SOURCES_BEAN) Map<String, DataSource> targetDataSources,
+            @Qualifier(MigrationConstants.TENANT_CONFIG_MAP_BEAN)
+            Map<String, TenantDatabaseProperties> tenantConfigMap) {
         this.properties = properties;
         this.resolver = resolver;
         this.schemaLock = schemaLock;
         this.provisioningService = provisioningService;
         this.liquibaseService = liquibaseService;
         this.infrastructureRunner = infrastructureRunner;
-        this.validator = validator;
         this.retryExecutor = retryExecutor;
         this.targetDataSources = targetDataSources;
+        this.tenantConfigMap = tenantConfigMap;
     }
 
     /**
@@ -134,40 +136,21 @@ public class TenantMigrationRunner {
     }
 
     /**
-     * Validates one tenant's migration configuration.
-     *
-     * @param tenantId the tenant identifier
-     * @param tenant the tenant properties
-     * @return the problems found, empty when valid
-     */
-    public List<String> validateTenant(String tenantId, TenantDatabaseProperties tenant) {
-        return this.validator.validateTenant(tenantId, tenant);
-    }
-
-    /**
-     * Migrates every tenant, in tenant-ID order when sequential. Tenants whose database failed Phase 1 are skipped,
-     * and tenants that declare the same schema in the same database are migrated once. With
+     * Migrates every tenant, in tenant-ID order when sequential, whether or not Phase 1 succeeded for its
+     * database. Tenants that declare the same schema in the same database are migrated once. With
      * {@code sqldao.liquibase.parallelism} above one, up to that many tenants are migrated at the same time, and
      * this method returns only after every started migration has finished. A failed tenant is logged and the rest
      * are still migrated; the method does not throw for migration failures.
      *
      * @param tenants the tenants by identifier
-     * @param skipDatabases keys of databases whose Phase 1 failed
      * @param session the migration session that owns the admin pools
      * @return identifiers of tenants that failed or were skipped
      */
-    public Set<String> migrateAllTenants(Map<String, TenantDatabaseProperties> tenants, Set<String> skipDatabases,
-            MigrationSession session) {
+    public Set<String> migrateAllTenants(Map<String, TenantDatabaseProperties> tenants, MigrationSession session) {
         Set<String> failedTenants = new TreeSet<>();
-        Map<String, TenantDatabaseProperties> toMigrate = selectTenants(tenants, skipDatabases, failedTenants);
-        int workers = Math.min(this.properties.getParallelism(), toMigrate.size());
-        if (workers <= 1) {
-            toMigrate.forEach((tenantId, tenant) -> {
-                if (!migrateUnderTenantLock(tenantId, tenant, session)) {
-                    failedTenants.add(tenantId);
-                }
-            });
-        } else {
+        Map<String, TenantDatabaseProperties> toMigrate = selectTenants(tenants, failedTenants);
+        if (!toMigrate.isEmpty()) {
+            int workers = Math.min(this.properties.getParallelism(), toMigrate.size());
             failedTenants.addAll(migrateInParallel(toMigrate, workers, session));
         }
         return failedTenants;
@@ -175,12 +158,13 @@ public class TenantMigrationRunner {
 
     /**
      * Migrates a tenant that is being onboarded at runtime, before its route is published. Runs Phase 1 for its
-     * database first when a public changelog is set. Never throws for migration failures.
+     * database first when a public changelog is set; the tenant is migrated even when Phase 1 failed. Never throws
+     * for migration failures.
      *
      * @param tenantId the tenant identifier
      * @param tenant the tenant properties
      * @param tenantPool the tenant's new, not yet registered pool
-     * @return {@code true} if the tenant was migrated
+     * @return {@code true} if the tenant's own migration succeeded
      */
     public boolean migrateTenant(String tenantId, TenantDatabaseProperties tenant, DataSource tenantPool) {
         Lock lock = tenantLock(tenantId);
@@ -189,12 +173,12 @@ public class TenantMigrationRunner {
             boolean runPhaseOne = StringUtils.isNotBlank(this.properties.getPublicChangeLog());
             if (runPhaseOne && !this.infrastructureRunner.migrateDatabase(
                     this.resolver.databaseOf(tenantId, tenant), session)) {
-                return false;
+                LOGGER.error(MigrationConstants.LOG_PHASE_ONE_FAILED_FOR_TENANT_DATABASE, tenantId);
             }
             migrateSchema(tenantId, tenant, tenantPool, session);
             return true;
         } catch (RuntimeException e) {
-            LOGGER.error("Migration of tenant {} failed: {}", tenantId, e.getMessage(), e);
+            LOGGER.error(MigrationConstants.LOG_TENANT_MIGRATION_FAILED, tenantId, e.getMessage(), e);
             return false;
         } finally {
             lock.unlock();
@@ -202,47 +186,62 @@ public class TenantMigrationRunner {
     }
 
     /**
-     * Rolls back the last {@code count} changesets of a tenant with Liquibase {@code rollbackCount}. Run it while the
-     * service is not deploying, so that a starting pod does not immediately re-apply them.
+     * Rolls back the last {@code count} changesets of a configured tenant with Liquibase {@code rollbackCount}.
+     * Run it while the service is not deploying, so that a starting pod does not immediately re-apply them.
      *
      * @param tenantId the tenant identifier
-     * @param tenant the tenant properties
-     * @param tenantPool the tenant's pool, used when no admin alias applies
-     * @param count number of changesets to roll back
-     * @throws MigrationException with {@link MigrationErrorCode#ROLLBACK_FAILED} on failure
+     * @param count number of changesets to roll back, must be positive
+     * @throws MigrationException if the tenant or count is invalid, or the rollback fails
      */
-    public void rollbackTenant(String tenantId, TenantDatabaseProperties tenant, DataSource tenantPool, int count) {
+    public void rollbackTenant(String tenantId, int count) {
+        if (StringUtils.isBlank(tenantId) || count < 1) {
+            throw new MigrationException(MigrationConstants.MSG_ROLLBACK_REQUEST_INVALID,
+                    tenantId, MigrationErrorCode.INVALID_CONFIGURATION);
+        }
+        TenantDatabaseProperties tenant = this.tenantConfigMap.get(tenantId);
+        if (tenant == null) {
+            throw new MigrationException(String.format(MigrationConstants.MSG_TENANT_CONFIG_NOT_FOUND, tenantId),
+                    tenantId, MigrationErrorCode.INVALID_CONFIGURATION);
+        }
         Lock lock = tenantLock(tenantId);
         lock.lock();
-        try (MigrationSession session = this.resolver.openSession()) {
-            DataSource dataSource = session.resolve(tenantId, tenant, tenantPool);
-            this.schemaLock.withLockedConnection(dataSource, tenantId, tenant.getSchema(),
-                    this.properties.getLockTimeoutSeconds(), connection -> this.liquibaseService
-                            .rollbackMigrations(connection, tenantId, tenant.getSchema(), count));
-            LOGGER.info("Rolled back {} changeset(s) for tenant {}", count, tenantId);
+        try {
+            try (MigrationSession session = this.resolver.openSession()) {
+                DataSource dataSource = session.resolve(tenantId, tenant, this.targetDataSources.get(tenantId));
+                this.schemaLock.withLockedConnection(dataSource, tenantId, tenant.getSchema(),
+                        this.properties.getLockTimeoutSeconds(), connection -> this.liquibaseService
+                                .rollbackMigrations(connection, tenantId, tenant.getSchema(), count));
+                LOGGER.info(MigrationConstants.LOG_ROLLED_BACK, count, tenantId);
+            }
         } finally {
             lock.unlock();
         }
     }
 
     /**
-     * Picks the tenants to migrate, in tenant-ID order. Done before any worker starts, so that skipping and
-     * schema de-duplication need no shared mutable state.
+     * Picks the tenants to migrate, in tenant-ID order. Done before any worker starts, so that schema
+     * de-duplication needs no shared mutable state. A tenant whose JDBC URL is unusable is added to
+     * {@code failedTenants} and left out.
      */
     private Map<String, TenantDatabaseProperties> selectTenants(Map<String, TenantDatabaseProperties> tenants,
-            Set<String> skipDatabases, Set<String> failedTenants) {
+            Set<String> failedTenants) {
         Map<String, TenantDatabaseProperties> selected = new LinkedHashMap<>();
         Set<String> migratedSchemas = new HashSet<>();
         for (Map.Entry<String, TenantDatabaseProperties> entry : new TreeMap<>(tenants).entrySet()) {
             String tenantId = entry.getKey();
             TenantDatabaseProperties tenant = entry.getValue();
-            String databaseKey = MigrationDataSourceResolver.normalizeJdbcUrl(tenant.getJdbcUrl());
-            if (skipDatabases.contains(databaseKey)) {
-                LOGGER.warn("Skipping tenant {}: Phase 1 failed for its database {}", tenantId, databaseKey);
+            String databaseKey;
+            try {
+                databaseKey = MigrationDataSourceResolver.normalizeJdbcUrl(tenant.getJdbcUrl());
+            } catch (MigrationException e) {
+                LOGGER.error(MigrationConstants.LOG_TENANT_SKIPPED, tenantId, e.getMessage());
                 failedTenants.add(tenantId);
-            } else if (tenant.getSchema() != null && !migratedSchemas.add(databaseKey + "/" + tenant.getSchema())) {
-                LOGGER.warn("Tenant {} uses schema {} of database {}, which was already migrated; skipping", tenantId,
-                        tenant.getSchema(), databaseKey);
+                continue;
+            }
+            if (tenant.getSchema() != null && !migratedSchemas.add(
+                    String.format(MigrationConstants.DATABASE_SCHEMA_KEY_FORMAT, databaseKey, tenant.getSchema()))) {
+                LOGGER.warn(MigrationConstants.LOG_SCHEMA_ALREADY_MIGRATED, tenantId, tenant.getSchema(),
+                        databaseKey);
             } else {
                 selected.put(tenantId, tenant);
             }
@@ -252,11 +251,12 @@ public class TenantMigrationRunner {
 
     private Set<String> migrateInParallel(Map<String, TenantDatabaseProperties> tenants, int workers,
             MigrationSession session) {
-        LOGGER.info("Migrating {} tenant(s) with {} parallel workers", tenants.size(), workers);
+        LOGGER.info(MigrationConstants.LOG_MIGRATING_TENANTS, tenants.size(), workers);
         Set<String> failedTenants = ConcurrentHashMap.newKeySet();
         AtomicInteger threadNumber = new AtomicInteger();
         ExecutorService executor = Executors.newFixedThreadPool(workers, runnable -> {
-            Thread thread = new Thread(runnable, WORKER_THREAD_PREFIX + threadNumber.incrementAndGet());
+            Thread thread = new Thread(runnable,
+                    MigrationConstants.WORKER_THREAD_PREFIX + threadNumber.incrementAndGet());
             thread.setDaemon(true);
             return thread;
         });
@@ -283,12 +283,12 @@ public class TenantMigrationRunner {
             try {
                 future.get();
             } catch (ExecutionException e) {
-                LOGGER.error("A tenant migration worker failed unexpectedly: {}", e.getCause().getMessage(),
+                LOGGER.error(MigrationConstants.LOG_WORKER_FAILED, e.getCause().getMessage(),
                         e.getCause());
             } catch (InterruptedException e) {
                 executor.shutdownNow();
                 Thread.currentThread().interrupt();
-                LOGGER.warn("Interrupted while migrating tenants; the remaining tenants are not migrated");
+                LOGGER.error(MigrationConstants.LOG_MIGRATION_INTERRUPTED);
                 return;
             }
         }
@@ -302,7 +302,7 @@ public class TenantMigrationRunner {
             migrateSchema(tenantId, tenant, this.targetDataSources.get(tenantId), session);
             return true;
         } catch (RuntimeException e) {
-            LOGGER.error("Migration of tenant {} failed: {}", tenantId, e.getMessage(), e);
+            LOGGER.error(MigrationConstants.LOG_TENANT_MIGRATION_FAILED, tenantId, e.getMessage(), e);
             return false;
         } finally {
             lock.unlock();
@@ -313,7 +313,7 @@ public class TenantMigrationRunner {
             MigrationSession session) {
         String schema = tenant.getSchema();
         // One attempt resolves the datasource too, because creating an admin pool fails when the database is down.
-        this.retryExecutor.run("tenant " + tenantId, () -> {
+        this.retryExecutor.run(String.format(MigrationConstants.TARGET_TENANT_FORMAT, tenantId), () -> {
             DataSource dataSource = session.resolve(tenantId, tenant, tenantPool);
             this.schemaLock.withLockedConnection(dataSource, tenantId, schema,
                     this.properties.getLockTimeoutSeconds(), connection -> {
@@ -324,6 +324,6 @@ public class TenantMigrationRunner {
                                 this.properties.getChangeLog());
                     });
         });
-        LOGGER.info("Migrated tenant {}", tenantId);
+        LOGGER.info(MigrationConstants.LOG_TENANT_MIGRATED, tenantId);
     }
 }

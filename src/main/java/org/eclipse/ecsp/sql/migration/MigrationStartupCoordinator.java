@@ -39,6 +39,8 @@
 
 package org.eclipse.ecsp.sql.migration;
 
+import org.apache.commons.lang3.StringUtils;
+import org.eclipse.ecsp.sql.dao.constants.MigrationConstants;
 import org.eclipse.ecsp.sql.dao.constants.MultitenantConstants;
 import org.eclipse.ecsp.sql.migration.MigrationDataSourceResolver.MigrationSession;
 import org.eclipse.ecsp.sql.migration.SqlDaoLiquibaseProperties.StartupMode;
@@ -49,18 +51,15 @@ import org.springframework.beans.factory.DisposableBean;
 import org.springframework.beans.factory.InitializingBean;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
-import org.springframework.boot.availability.AvailabilityChangeEvent;
-import org.springframework.boot.availability.ReadinessState;
-import org.springframework.context.event.EventListener;
 import org.springframework.stereotype.Component;
 import java.util.Collections;
-import java.util.ConcurrentModificationException;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
+import java.util.TreeSet;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
-import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicReference;
 
 /**
  * Runs the startup migration phases.
@@ -68,17 +67,17 @@ import java.util.concurrent.atomic.AtomicBoolean;
  * <p>In {@code blocking} mode the phases run in {@link #afterPropertiesSet()}. This bean is reported as a
  * database initializer by {@link MigrationDatabaseInitializerDetector}, so the {@code EntityManagerFactory}, JDBC
  * templates, and {@code @DependsOnDatabaseInitialization} beans are created only after migrations complete. In
- * {@code after-ready} mode the phases run on a single background thread once the application accepts traffic.
- * Configuration checks always run in {@link #afterPropertiesSet()} and always fail startup. A migration failure
- * never does: it is retried, then logged, and the application continues without that tenant migrated.
+ * {@code async} mode the phases run on a single background thread that starts from {@link #afterPropertiesSet()}, so
+ * the migrations overlap with the rest of the application startup; startup code that touches tenant tables may then
+ * run before they are migrated. Configuration checks always run in {@link #afterPropertiesSet()} and always fail
+ * startup. A migration failure never does: it is retried, then logged, and the application continues without that
+ * tenant migrated.
  */
 @Component
 @ConditionalOnLiquibaseEnabled
 public class MigrationStartupCoordinator implements InitializingBean, DisposableBean {
 
     private static final Logger LOGGER = LoggerFactory.getLogger(MigrationStartupCoordinator.class);
-    private static final int SNAPSHOT_ATTEMPTS = 3;
-    private static final String THREAD_NAME = "sqldao-liquibase-migration";
 
     private final SqlDaoLiquibaseProperties properties;
     private final MigrationConfigurationValidator validator;
@@ -87,8 +86,7 @@ public class MigrationStartupCoordinator implements InitializingBean, Disposable
     private final TenantMigrationRunner tenantRunner;
     private final Map<String, TenantDatabaseProperties> tenantConfigMap;
     private final boolean multitenancyEnabled;
-    private final AtomicBoolean afterReadyStarted = new AtomicBoolean();
-    private volatile ExecutorService executor;
+    private final AtomicReference<ExecutorService> executor = new AtomicReference<>();
 
     /**
      * Creates the coordinator.
@@ -104,8 +102,8 @@ public class MigrationStartupCoordinator implements InitializingBean, Disposable
     public MigrationStartupCoordinator(SqlDaoLiquibaseProperties properties, MigrationConfigurationValidator validator,
             MigrationDataSourceResolver resolver, InfrastructureMigrationRunner infrastructureRunner,
             TenantMigrationRunner tenantRunner,
-            @Qualifier("tenantConfigMap") Map<String, TenantDatabaseProperties> tenantConfigMap,
-            @Value("${" + MultitenantConstants.MULTITENANCY_ENABLED + ":false}") boolean multitenancyEnabled) {
+            @Qualifier(MigrationConstants.TENANT_CONFIG_MAP_BEAN) Map<String, TenantDatabaseProperties> tenantConfigMap,
+            @Value(MigrationConstants.MULTITENANCY_ENABLED_EXPRESSION) boolean multitenancyEnabled) {
         this.properties = properties;
         this.validator = validator;
         this.resolver = resolver;
@@ -116,7 +114,8 @@ public class MigrationStartupCoordinator implements InitializingBean, Disposable
     }
 
     /**
-     * Validates the configuration and, in {@code blocking} mode, runs the startup phases.
+     * Validates the configuration, then runs the startup phases: in {@code blocking} mode before returning, in
+     * {@code async} mode on a background thread.
      *
      * @throws MigrationException on invalid configuration
      */
@@ -124,93 +123,71 @@ public class MigrationStartupCoordinator implements InitializingBean, Disposable
     public void afterPropertiesSet() {
         Map<String, TenantDatabaseProperties> tenants = snapshot();
         this.validator.validate(tenants);
-        if (!this.properties.isRunOnStartup()) {
-            LOGGER.info("sqldao.liquibase.run-on-startup=false; no startup migrations");
-            return;
-        }
         if (this.properties.getStartupMode() == StartupMode.BLOCKING) {
             runPhases(tenants);
         } else {
-            LOGGER.info("Startup migrations deferred until the application accepts traffic");
+            LOGGER.info(MigrationConstants.LOG_STARTUP_IN_BACKGROUND);
+            startBackgroundMigration(tenants);
         }
     }
 
-    /**
-     * Starts the {@code after-ready} migrations when the application first accepts traffic.
-     *
-     * @param event the readiness change
-     */
-    @EventListener
-    public void onAcceptingTraffic(AvailabilityChangeEvent<ReadinessState> event) {
-        if (this.properties.getStartupMode() != StartupMode.AFTER_READY || !this.properties.isRunOnStartup()
-                || event.getState() != ReadinessState.ACCEPTING_TRAFFIC
-                || !this.afterReadyStarted.compareAndSet(false, true)) {
-            return;
-        }
-        this.executor = Executors.newSingleThreadExecutor(runnable -> {
-            Thread thread = new Thread(runnable, THREAD_NAME);
+    private void startBackgroundMigration(Map<String, TenantDatabaseProperties> tenants) {
+        ExecutorService migrationExecutor = Executors.newSingleThreadExecutor(runnable -> {
+            Thread thread = new Thread(runnable, MigrationConstants.MIGRATION_THREAD_NAME);
             thread.setDaemon(true);
             return thread;
         });
-        this.executor.execute(this::runAfterReady);
+        this.executor.set(migrationExecutor);
+        migrationExecutor.execute(() -> runPhases(tenants));
     }
 
     /**
-     * Stops the {@code after-ready} migration thread.
+     * Stops the {@code async} migration thread.
      */
     @Override
     public void destroy() {
-        ExecutorService current = this.executor;
+        ExecutorService current = this.executor.getAndSet(null);
         if (current != null) {
             current.shutdownNow();
         }
     }
 
     /**
-     * Runs the {@code after-ready} phases. The application keeps serving traffic whatever happens.
+     * Runs the phases. A failure is logged and never propagates, so the application keeps starting.
      */
-    void runAfterReady() {
-        try {
-            runPhases(snapshot());
-        } catch (RuntimeException e) {
-            LOGGER.error("Startup migrations failed: {}", e.getMessage(), e);
-        }
-    }
-
     private void runPhases(Map<String, TenantDatabaseProperties> tenants) {
         long start = System.currentTimeMillis();
-        LOGGER.info("Running Liquibase migrations for {} tenant(s)", tenants.size());
+        LOGGER.info(MigrationConstants.LOG_RUNNING_MIGRATIONS, tenants.size());
         try (MigrationSession session = this.resolver.openSession()) {
-            Set<String> failedDatabases = this.infrastructureRunner.runInfrastructureMigrations(tenants, session);
-            Set<String> failedTenants = this.tenantRunner.migrateAllTenants(tenants, failedDatabases, session);
-            if (failedDatabases.isEmpty() && failedTenants.isEmpty()) {
-                LOGGER.info("Liquibase migrations completed in {} ms", System.currentTimeMillis() - start);
+
+            Set<String> failedDatabases = new TreeSet<>();
+            if (StringUtils.isBlank(this.properties.getPublicChangeLog())) {
+                LOGGER.info(MigrationConstants.LOG_PHASE_ONE_SKIPPED);
             } else {
-                LOGGER.warn("Liquibase migrations completed in a degraded state; failed databases: {}, failed or "
-                        + "skipped tenants: {}", failedDatabases, failedTenants);
+                failedDatabases = this.infrastructureRunner.runInfrastructureMigrations(tenants, session);
+            }
+            // irrespective of failure in phase 1, continue with tenant migrations for phase 2 and 3
+            Set<String> failedTenants = this.tenantRunner.migrateAllTenants(tenants, session);
+            if (failedDatabases.isEmpty() && failedTenants.isEmpty()) {
+                LOGGER.info(MigrationConstants.LOG_MIGRATIONS_COMPLETED, System.currentTimeMillis() - start);
+            } else {
+                LOGGER.error(MigrationConstants.LOG_MIGRATIONS_DEGRADED, failedDatabases, failedTenants);
             }
         } catch (RuntimeException e) {
-            LOGGER.error("Startup migrations failed; continuing without them: {}", e.getMessage(), e);
+            LOGGER.error(MigrationConstants.LOG_STARTUP_MIGRATIONS_FAILED, e.getMessage(), e);
         }
     }
 
     /**
-     * Copies the tenants, so that concurrent runtime onboarding cannot disturb iteration. Only the default tenant
-     * has a pool when multitenancy is disabled.
+     * Copies the tenants, so that concurrent runtime onboarding cannot disturb iteration. The tenant map is a
+     * {@code ConcurrentHashMap}, so copying it while it is mutated is safe. Only the default tenant has a pool
+     * when multitenancy is disabled.
      */
     private Map<String, TenantDatabaseProperties> snapshot() {
-        for (int attempt = 1; ; attempt++) {
-            try {
-                Map<String, TenantDatabaseProperties> copy = new TreeMap<>(this.tenantConfigMap);
-                if (!this.multitenancyEnabled) {
-                    copy.keySet().retainAll(Set.of(MultitenantConstants.DEFAULT_TENANT_ID));
-                }
-                return Collections.unmodifiableMap(copy);
-            } catch (ConcurrentModificationException e) {
-                if (attempt >= SNAPSHOT_ATTEMPTS) {
-                    throw e;
-                }
-            }
+        Map<String, TenantDatabaseProperties> copy = new TreeMap<>(this.tenantConfigMap);
+        if (!this.multitenancyEnabled) {
+            copy.keySet().retainAll(Set.of(MultitenantConstants.DEFAULT_TENANT_ID));
         }
+        return Collections.unmodifiableMap(copy);
     }
 }
