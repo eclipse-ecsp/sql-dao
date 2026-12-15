@@ -74,6 +74,7 @@ import java.sql.SQLException;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
+import java.util.Optional;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
@@ -578,5 +579,31 @@ public class PostgresDbConfig {
         LOGGER.info("Removing credentials provider for tenant: {}", tenantId);
         credsProviderMap.remove(tenantId);
         LOGGER.info("Successfully removed credentials provider for tenant: {}", tenantId);
+    }
+
+    /**
+     * Returns the credentials provider currently registered for a tenant.
+     *
+     * @param tenantId The unique identifier for the tenant
+     * @return the registered provider, or empty
+     */
+    public Optional<CredentialsProvider> findCredentialsProvider(String tenantId) {
+        return Optional.ofNullable(credsProviderMap.get(tenantId));
+    }
+
+    /**
+     * Restores a tenant's previous credentials provider after a failed onboarding, so that the scheduled
+     * credentials refresh never applies the new credentials to the previous pool.
+     *
+     * @param tenantId The unique identifier for the tenant
+     * @param previous The previous provider, or {@code null} to remove the tenant's provider
+     */
+    public void restoreCredentialsProvider(String tenantId, @Nullable CredentialsProvider previous) {
+        if (previous == null) {
+            credsProviderMap.remove(tenantId);
+        } else {
+            credsProviderMap.put(tenantId, previous);
+        }
+        LOGGER.info("Restored previous credentials provider for tenant: {}", tenantId);
     }
 }

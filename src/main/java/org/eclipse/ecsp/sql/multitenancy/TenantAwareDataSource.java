@@ -39,16 +39,21 @@
 
 package org.eclipse.ecsp.sql.multitenancy;
 
+import java.sql.Connection;
 import java.sql.SQLException;
 import java.util.HashMap;
 import java.util.Map;
 import java.util.Optional;
+import java.util.concurrent.locks.Lock;
 import java.util.logging.Level;
 import java.util.logging.Logger;
 import javax.sql.DataSource;
+import org.eclipse.ecsp.sql.authentication.CredentialsProvider;
 import org.eclipse.ecsp.sql.dao.constants.MultitenantConstants;
 import org.eclipse.ecsp.sql.exception.SqlDaoException;
+import org.eclipse.ecsp.sql.migration.TenantMigrationRunner;
 import org.eclipse.ecsp.sql.postgress.config.PostgresDbConfig;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.beans.factory.annotation.Value;
@@ -71,6 +76,8 @@ public class TenantAwareDataSource {
 
     private static final Logger logger = Logger.getLogger(TenantAwareDataSource.class.getName());
 
+    private static final int CONNECTION_VALIDATION_TIMEOUT_SECONDS = 5;
+
     @Value("${" + MultitenantConstants.MULTITENANCY_ENABLED + ":false}")
     private boolean isMultitenancyEnabled;
 
@@ -84,6 +91,10 @@ public class TenantAwareDataSource {
     @Autowired
     @Qualifier("tenantConfigMap")
     private Map<String, TenantDatabaseProperties> tenantConfigMap;
+
+    /** Present only when sqldao.liquibase.enabled=true. */
+    @Autowired
+    private ObjectProvider<TenantMigrationRunner> migrationRunnerProvider;
 
     private TenantRoutingDataSource tenantRoutingDataSource;
 
@@ -121,12 +132,16 @@ public class TenantAwareDataSource {
 
         /**
      * Adds or updates a tenant-specific datasource at runtime.
+     *
+     * <p>With Liquibase enabled, the tenant is migrated on its new pool before its route is published, under the
+     * tenant's lock rather than the routing monitor. A failed migration is retried and then logged; the new pool is
+     * registered anyway, so the tenant is routable in an unmigrated state.
      * 
      * @param tenantId
      * @param tenantDatabaseProperties
      * @return
      */
-    public synchronized boolean addOrUpdateTenantDataSource(String tenantId, TenantDatabaseProperties tenantDatabaseProperties) {
+    public boolean addOrUpdateTenantDataSource(String tenantId, TenantDatabaseProperties tenantDatabaseProperties) {
         logger.info("Adding/updating tenant datasource for: " + tenantId);
 
         // Validating multitenancy is enabled
@@ -144,21 +159,35 @@ public class TenantAwareDataSource {
             return false;
         }
 
+        TenantMigrationRunner migrationRunner = migrationRunner();
+        Lock tenantLock = migrationRunner != null ? migrationRunner.tenantLock(tenantId) : null;
+        if (tenantLock != null) {
+            tenantLock.lock();
+        }
         try {
-            return performAddOrUpdate(tenantId, tenantDatabaseProperties);
+            synchronized (this) {
+                return performAddOrUpdate(tenantId, tenantDatabaseProperties, migrationRunner);
+            }
         } catch (Exception exception) {
             logger.log(Level.SEVERE, "Error adding or update tenant datasource for " + tenantId + ": " + exception.getMessage());
             throw new SqlDaoException("Error adding or update tenant datasource for " + tenantId, exception);
+        } finally {
+            if (tenantLock != null) {
+                tenantLock.unlock();
+            }
         }
     }
 
     /**
      * Removes a tenant-specific datasource at runtime.
+     *
+     * <p>With Liquibase enabled, the tenant's lock is taken first, so removal cannot interleave with an in-progress
+     * onboarding of the same tenant.
      * 
      * @param tenantId The tenant identifier to remove
      * @return true if operation succeeded, false otherwise
      */
-    public synchronized boolean removeTenantDataSource(String tenantId) {
+    public boolean removeTenantDataSource(String tenantId) {
         logger.info("Remove tenant datasource for: " + tenantId);
 
         // Validate preconditions
@@ -171,11 +200,22 @@ public class TenantAwareDataSource {
             return false;
         }
 
+        TenantMigrationRunner migrationRunner = migrationRunner();
+        Lock tenantLock = migrationRunner != null ? migrationRunner.tenantLock(normalizedTenantId.get()) : null;
+        if (tenantLock != null) {
+            tenantLock.lock();
+        }
         try {
-            return performRemove(normalizedTenantId.get());
+            synchronized (this) {
+                return performRemove(normalizedTenantId.get());
+            }
         } catch (Exception exception) {
             handleOperationError("removing", normalizedTenantId.get(), exception);
             throw new SqlDaoException("Error removing tenant datasource for " + normalizedTenantId.get(), exception);
+        } finally {
+            if (tenantLock != null) {
+                tenantLock.unlock();
+            }
         }
     }
 
@@ -226,37 +266,73 @@ public class TenantAwareDataSource {
     }
 
     /**
-     * Performs the actual add or update operation.
-     * 
+     * Performs the actual add or update operation. The new pool is created first and, when Liquibase is enabled,
+     * the tenant is migrated on it before its route is published. A failed migration is logged and the tenant is
+     * registered anyway. Until the route is published, any failure restores the previous credentials provider and
+     * closes the new pool.
+     *
      * @param tenantId The normalized tenant identifier
      * @param tenantDatabaseProperties The database properties
+     * @param migrationRunner The migration runner, or {@code null} when Liquibase is disabled
      * @return true if operation succeeded, false otherwise
      */
-    private boolean performAddOrUpdate(String tenantId, TenantDatabaseProperties tenantDatabaseProperties)
-        throws InterruptedException, SQLException {
+    private boolean performAddOrUpdate(String tenantId, TenantDatabaseProperties tenantDatabaseProperties,
+            TenantMigrationRunner migrationRunner) throws InterruptedException, SQLException {
+        CredentialsProvider previousProvider = postgresDbConfig.findCredentialsProvider(tenantId).orElse(null);
+        DataSource newDataSource = null;
+        boolean registered = false;
+        try {
+            newDataSource = createDataSource(tenantId, tenantDatabaseProperties).orElse(null);
+            if (newDataSource == null) {
+                return false;
+            }
+            if (migrationRunner != null) {
+                testConnection(tenantId, newDataSource);
+                if (!migrationRunner.migrateTenant(tenantId, tenantDatabaseProperties, newDataSource)) {
+                    logger.warning(String.format("Migration failed for tenant %s; registering it anyway", tenantId));
+                }
+            }
 
-        // Create new datasource
-        Optional<DataSource> newDataSource = createDataSource(tenantId, tenantDatabaseProperties);
-        if (!newDataSource.isPresent()) {
-            return false;
+            // Get existing datasource before replacement
+            Optional<DataSource> existingDataSource = Optional.ofNullable(targetDataSources.get(tenantId));
+            updateDataSourceMap(tenantId, newDataSource);
+            refreshTenantRoutingDataSource();
+            tenantConfigMap.put(tenantId, tenantDatabaseProperties);
+            registered = true;
+
+            // Clean up old datasource
+            existingDataSource.ifPresent(ds -> closeConnection(ds, tenantId));
+            logger.info("Successfully added/updated datasource for tenant: " + tenantId);
+            return true;
+        } finally {
+            if (!registered) {
+                postgresDbConfig.restoreCredentialsProvider(tenantId, previousProvider);
+                closeQuietly(newDataSource, tenantId);
+            }
         }
+    }
 
-        // Get existing datasource before replacement
-        Optional<DataSource> existingDataSource = Optional.ofNullable(
-            (DataSource) targetDataSources.get(tenantId));
+    private void testConnection(String tenantId, DataSource dataSource) throws SQLException {
+        try (Connection connection = dataSource.getConnection()) {
+            if (!connection.isValid(CONNECTION_VALIDATION_TIMEOUT_SECONDS)) {
+                throw new SQLException("Connection validation failed for tenant " + tenantId);
+            }
+        }
+    }
 
-        // Update datasource map
-        updateDataSourceMap(tenantId, newDataSource.get());
+    private void closeQuietly(DataSource dataSource, String tenantId) {
+        if (dataSource == null) {
+            return;
+        }
+        try {
+            postgresDbConfig.cleanupDataSource(dataSource);
+        } catch (Exception e) {
+            logger.warning("Error while closing the new datasource for tenant " + tenantId + ": " + e.getMessage());
+        }
+    }
 
-        // Refresh routing
-        refreshTenantRoutingDataSource();
-
-        // Clean up old datasource
-        existingDataSource.ifPresent(ds -> closeConnection(ds, tenantId));
-        // Update multi-tenant properties
-        tenantConfigMap.put(tenantId, tenantDatabaseProperties);
-        logger.info("Successfully added/updated datasource for tenant: " + tenantId);
-        return true;
+    private TenantMigrationRunner migrationRunner() {
+        return migrationRunnerProvider != null ? migrationRunnerProvider.getIfAvailable() : null;
     }
 
     /**

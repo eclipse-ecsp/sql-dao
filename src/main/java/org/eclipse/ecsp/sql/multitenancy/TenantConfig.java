@@ -39,8 +39,8 @@
 
 package org.eclipse.ecsp.sql.multitenancy;
 
-import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -67,6 +67,6 @@ public class TenantConfig {
     @Bean("tenantConfigMap")
     @ConfigurationProperties(prefix = "tenants.profile")
     public Map<String, TenantDatabaseProperties> tenantConfigMap() {
-        return new HashMap<>();
+        return new ConcurrentHashMap<>();
     }
 }
